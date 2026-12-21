@@ -11,12 +11,18 @@ import {
   InMemoryCredentialStore,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import {
+  createHarnessContext,
+  createHarnessResourceLoader,
+  isHarnessEnabled,
+} from "./extensions/index.mjs";
 
 /**
- * Official vanilla `@earendil-works/pi-coding-agent@1.10.0` runner (no custom Pi Extensions / patches).
+ * Official `@earendil-works/pi-coding-agent@1.10.0` runner with pluggable OpsPi Harness extensions.
  * Supports:
  * - mode="pi": real LLM via ModelRuntime (LLM_PROVIDER, LLM_MODEL, LLM_API_KEY, optional LLM_BASE_URL)
  * - mode="pi-scripted": deterministic scripted fauxProvider driving the real official Pi AgentSession
+ * - toggle: OPSPI_HARNESS_ENABLED (default true) or params.harness_enabled boolean override
  */
 export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewayTool }) {
   const {
@@ -28,7 +34,20 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
     summary = "",
     hypothesis = null,
     branch_findings: branchFindings = [],
+    script_scenario: scriptScenario = process.env.OPSPI_PI_SCRIPT_SCENARIO || "",
   } = params;
+
+  const harnessEnabled = isHarnessEnabled(params);
+  const harnessCtx = createHarnessContext({
+    incidentId,
+    branch,
+    stage,
+    phase: params.phase || "",
+    signal,
+    emitEvent,
+    branchFindings,
+    mode,
+  });
 
   const captured = {
     triage: null,
@@ -51,7 +70,15 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
   let runtime;
   let model;
   if (mode === "pi-scripted") {
-    const faux = buildScriptedFauxProvider({ stage, service, alertName, hypothesis, branchFindings, captured });
+    const faux = buildScriptedFauxProvider({
+      stage,
+      service,
+      alertName,
+      hypothesis,
+      branchFindings,
+      captured,
+      scenario: scriptScenario,
+    });
     runtime = await ModelRuntime.create({
       credentials: new InMemoryCredentialStore(),
       modelsPath: null,
@@ -65,12 +92,28 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
     model = resolved.model;
   }
 
+  const settingsManager = SettingsManager.inMemory();
+  const resourceLoader = await createHarnessResourceLoader({
+    cwd: process.cwd(),
+    agentDir: process.cwd(),
+    settingsManager,
+    harnessCtx,
+    enabled: harnessEnabled,
+  });
+
+  const loadedExtensions = resourceLoader.getExtensions();
+  if (loadedExtensions.errors?.length) {
+    const msg = loadedExtensions.errors.map((e) => `${e.path}: ${e.error}`).join("; ");
+    throw new Error(`failed to load OpsPi harness extensions: ${msg}`);
+  }
+
   const { session } = await createAgentSession({
     modelRuntime: runtime,
     model,
     noTools: "builtin",
+    resourceLoader,
     sessionManager: SessionManager.inMemory(),
-    settingsManager: SettingsManager.inMemory(),
+    settingsManager,
     customTools,
   });
 
@@ -84,7 +127,7 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
     if (ev.type === "message_update" && ev.assistantMessageEvent?.type === "text_delta") {
       const delta = ev.assistantMessageEvent.delta || "";
       if (delta) {
-        emitEvent(branch, "text_delta", { phase: params.phase || stage || "triage", delta });
+        emitEvent(branch, "text_delta", { phase: harnessCtx.getPhase(), delta });
       }
     }
   });
@@ -92,8 +135,8 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
   try {
     const prompt = buildStagePrompt({ stage, alertName, service, summary, hypothesis, branchFindings });
     emitEvent(branch, "phase_change", {
-      phase: params.phase || stage || "triage",
-      delta: `[pi-sdk:${mode}] 开始执行阶段 stage=${stage || "full"} branch=${branch}`,
+      phase: harnessCtx.getPhase(),
+      delta: `[pi-sdk:${mode}] 开始执行阶段 stage=${stage || "full"} branch=${branch} harness=${harnessEnabled}`,
     });
 
     await session.prompt(prompt);
@@ -102,7 +145,17 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
       throw new Error("aborted by Go control plane");
     }
 
-    return extractStageOutput({ stage, incidentId, branch, alertName, hypothesis, captured, session });
+    return extractStageOutput({
+      stage,
+      incidentId,
+      branch,
+      alertName,
+      hypothesis,
+      captured,
+      session,
+      harnessEnabled,
+      harnessCtx,
+    });
   } finally {
     signal?.removeEventListener("abort", onAbort);
     unsubscribe();
@@ -303,11 +356,14 @@ function buildStageTools({ stage, incidentId, branch, execGatewayTool, captured 
     },
   };
 
+  // Keep readTools + writeTool registered in all stages so Pi's `tool_call` hook
+  // (phase-gate) actively intercepts out-of-phase calls instead of failing with "Tool not found",
+  // while outbound LLM schemas are dynamically masked in `before_provider_request`.
   if (stage === "triage") {
-    return [readTools[0], readTools[1], submitTriageTool];
+    return [...readTools, writeTool, submitTriageTool];
   }
   if (stage === "investigate_branch") {
-    return [...readTools, submitBranchFindingTool];
+    return [...readTools, writeTool, submitBranchFindingTool];
   }
   if (stage === "merge") {
     return [...readTools, writeTool, submitReportTool];
@@ -315,11 +371,89 @@ function buildStageTools({ stage, incidentId, branch, execGatewayTool, captured 
   return [...readTools, writeTool, submitReportTool];
 }
 
-function buildScriptedFauxProvider({ stage, service, alertName, hypothesis, branchFindings, captured }) {
+function buildScriptedFauxProvider({
+  stage,
+  service,
+  alertName,
+  hypothesis,
+  branchFindings,
+  captured,
+  scenario = "",
+}) {
   const faux = fauxProvider({
     provider: "faux-opspi",
     models: [{ id: "opspi-scripted-1", contextWindow: 128000, maxTokens: 4096 }],
   });
+
+  if (stage === "triage" && scenario === "out-of-phase") {
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("k8s_rollback", { deployment: "order", revision: 12 })]),
+      fauxAssistantMessage([
+        fauxToolCall("query_metrics", { service }),
+        fauxToolCall("query_metrics", { service: "order" }),
+      ]),
+      fauxAssistantMessage([
+        fauxToolCall("submit_triage_hypotheses", {
+          summary: `Recovered after phase-gate check on ${alertName}.`,
+          hypotheses: [
+            {
+              branch_name: "hyp-order-db",
+              hypothesis: "Order service slow SQL or DB pool issue",
+              target_service: "order",
+            },
+            {
+              branch_name: "hyp-inventory-redis",
+              hypothesis: "Downstream inventory service Redis timeout",
+              target_service: "inventory",
+            },
+          ],
+        }),
+      ]),
+      fauxAssistantMessage("Triage recovered and converged cleanly."),
+    ]);
+    return faux;
+  }
+
+  if (stage === "triage" && scenario === "doom-loop") {
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("query_metrics", { service: "order" })]),
+      fauxAssistantMessage([fauxToolCall("query_metrics", { service: "order" })]),
+      // 3rd identical call triggers doom-loop-guard soft steering.
+      fauxAssistantMessage([fauxToolCall("query_metrics", { service: "order" })]),
+      // Steered onto a different diagnostic angle.
+      fauxAssistantMessage([fauxToolCall("check_service_health", { service: "gateway" })]),
+      fauxAssistantMessage([
+        fauxToolCall("submit_triage_hypotheses", {
+          summary: `Steered out of doom-loop during triage for ${alertName}.`,
+          hypotheses: [
+            {
+              branch_name: "hyp-order-db",
+              hypothesis: "Order service slow SQL or DB pool issue",
+              target_service: "order",
+            },
+            {
+              branch_name: "hyp-inventory-redis",
+              hypothesis: "Downstream inventory service Redis timeout",
+              target_service: "inventory",
+            },
+          ],
+        }),
+      ]),
+      fauxAssistantMessage("Triage steered and converged cleanly."),
+    ]);
+    return faux;
+  }
+
+  if (stage === "triage" && scenario === "doom-loop-break") {
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("query_metrics", { service: "order" })]),
+      fauxAssistantMessage([fauxToolCall("query_metrics", { service: "order" })]),
+      fauxAssistantMessage([fauxToolCall("query_metrics", { service: "order" })]),
+      fauxAssistantMessage([fauxToolCall("query_metrics", { service: "order" })]),
+      fauxAssistantMessage("Should have been circuit-broken before reaching here."),
+    ]);
+    return faux;
+  }
 
   if (stage === "triage") {
     faux.setResponses([
@@ -458,7 +592,17 @@ function buildStagePrompt({ stage, alertName, service, summary, hypothesis, bran
   return `Investigate alert ${alertName} on ${service} (${summary}), verify root cause, request k8s_rollback if needed, and call submit_root_cause_report.`;
 }
 
-function extractStageOutput({ stage, incidentId, branch, alertName, hypothesis, captured, session }) {
+function extractStageOutput({
+  stage,
+  incidentId,
+  branch,
+  alertName,
+  hypothesis,
+  captured,
+  session,
+  harnessEnabled,
+  harnessCtx,
+}) {
   if (stage === "triage") {
     return (
       captured.triage || {
@@ -489,6 +633,8 @@ function extractStageOutput({ stage, incidentId, branch, alertName, hypothesis, 
     branch,
     alert_name: alertName,
     engine: "pi-coding-agent@1.10.0",
+    harness_enabled: harnessEnabled,
+    guard_events_count: harnessCtx?.state?.guardEvents?.length || 0,
     suspected_service: captured.finalReport?.suspected_service || "order",
     root_cause: captured.finalReport?.root_cause || "unknown",
     remediation_status: captured.remediationStatus,

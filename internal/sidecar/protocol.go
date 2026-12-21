@@ -58,6 +58,8 @@ type RunParams struct {
 	Phase          string          `json:"phase"`
 	Stage          string          `json:"stage,omitempty"` // "" (full) | "triage" | "investigate_branch" | "merge"
 	SidecarMode    string          `json:"sidecar_mode,omitempty"`
+	HarnessEnabled *bool           `json:"harness_enabled,omitempty"`
+	ScriptScenario string          `json:"script_scenario,omitempty"`
 	Hypothesis     *Hypothesis     `json:"hypothesis,omitempty"`
 	BranchFindings []BranchFinding `json:"branch_findings,omitempty"`
 	Budget         RunBudget       `json:"budget"`
@@ -70,7 +72,7 @@ type AbortParams struct {
 
 type EventPayload struct {
 	Seq     int64           `json:"seq"`
-	Type    string          `json:"type"` // phase_change | text_delta | tool_call | tool_result | fork_started | fork_joined | final_report | error
+	Type    string          `json:"type"` // phase_change | text_delta | tool_call | tool_result | harness_guard | doom_loop_triggered | fork_started | fork_joined | final_report | error
 	Branch  string          `json:"branch"`
 	Phase   string          `json:"phase,omitempty"`
 	Delta   string          `json:"delta,omitempty"`

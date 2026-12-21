@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -67,7 +68,11 @@ func main() {
 		gateway.WithApprovalBackend(st, bus, approvalTimeout),
 		gateway.WithMaxInlineBytes(maxInline),
 	)
-	mgr := sidecar.NewManager("node", sidecarScript, gw).WithMode(envOr("OPSPI_SIDECAR_MODE", "mock"))
+	harnessEnabled := envBool("OPSPI_HARNESS_ENABLED", true)
+	mgr := sidecar.NewManager("node", sidecarScript, gw).
+		WithMode(envOr("OPSPI_SIDECAR_MODE", "mock")).
+		WithHarnessEnabled(harnessEnabled)
+	log.Printf("[opspi] harness extensions enabled: %v", harnessEnabled)
 	sched := scheduler.New(st, bus, mgr, 8)
 
 	apiSrv := api.NewServer(st, bus, sched, api.Config{
@@ -133,4 +138,19 @@ func envInt(k string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func envBool(k string, fallback bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(k)))
+	if v == "" {
+		return fallback
+	}
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }

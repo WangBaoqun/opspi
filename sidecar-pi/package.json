@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node src/rpc-bridge.mjs"
+    "start": "node src/rpc-bridge.mjs",
+    "test": "node --test src/extensions/harness.test.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.10.0",

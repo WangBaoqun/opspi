@@ -176,7 +176,7 @@ func (s *Scheduler) runIncident(ctx context.Context, inc store.Incident) {
 				BranchStatus:   "active",
 				Role:           mapEventTypeToRole(ev.Type),
 				ContentJSON:    nodeContent,
-				PinnedEvidence: ev.Type == "tool_result" || ev.Type == "final_report",
+				PinnedEvidence: ev.Type == "tool_result" || ev.Type == "final_report" || ev.Type == "harness_guard" || ev.Type == "doom_loop_triggered",
 				SeqNo:          seqCounter.Add(1),
 			})
 			if appendErr == nil {
@@ -485,6 +485,8 @@ func mapEventTypeToRole(evType string) string {
 		return "tool_result"
 	case "phase_change":
 		return "phase_change"
+	case "harness_guard", "doom_loop_triggered":
+		return "harness_guard"
 	case "final_report":
 		return "assistant"
 	default:

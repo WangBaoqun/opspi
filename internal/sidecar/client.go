@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,10 +19,11 @@ import (
 
 // Manager launches stateless Pi Sidecar processes and bridges bidirectional NDJSON-RPC.
 type Manager struct {
-	nodeBin     string
-	scriptPath  string
-	sidecarMode string
-	executor    gateway.ToolExecutor
+	nodeBin        string
+	scriptPath     string
+	sidecarMode    string
+	harnessEnabled *bool
+	executor       gateway.ToolExecutor
 }
 
 func NewManager(nodeBin, scriptPath string, executor gateway.ToolExecutor) *Manager {
@@ -40,6 +43,22 @@ func (m *Manager) WithMode(mode string) *Manager {
 	return m
 }
 
+func (m *Manager) WithHarnessEnabled(enabled bool) *Manager {
+	m.harnessEnabled = &enabled
+	return m
+}
+
+func upsertEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, prefix) {
+			out = append(out, entry)
+		}
+	}
+	return append(out, prefix+value)
+}
+
 // Run executes a single incident investigation in an isolated Pi Sidecar process.
 // Events are streamed to onEvent; canceling ctx triggers session.abort and process cleanup.
 func (m *Manager) Run(ctx context.Context, params RunParams, onEvent func(EventPayload)) (json.RawMessage, error) {
@@ -50,9 +69,18 @@ func (m *Manager) Run(ctx context.Context, params RunParams, onEvent func(EventP
 	if m.sidecarMode != "" && params.SidecarMode == "" {
 		params.SidecarMode = m.sidecarMode
 	}
-	if params.SidecarMode != "" {
-		cmd.Env = append(os.Environ(), "OPSPI_SIDECAR_MODE="+params.SidecarMode)
+	if m.harnessEnabled != nil && params.HarnessEnabled == nil {
+		cp := *m.harnessEnabled
+		params.HarnessEnabled = &cp
 	}
+	env := os.Environ()
+	if params.SidecarMode != "" {
+		env = upsertEnv(env, "OPSPI_SIDECAR_MODE", params.SidecarMode)
+	}
+	if params.HarnessEnabled != nil {
+		env = upsertEnv(env, "OPSPI_HARNESS_ENABLED", strconv.FormatBool(*params.HarnessEnabled))
+	}
+	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("stdin pipe: %w", err)
