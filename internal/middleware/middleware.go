@@ -37,12 +37,25 @@ func ParseAPIKeys(raw string) map[string]string {
 	return out
 }
 
+func isPublicRequest(r *http.Request) bool {
+	if r.URL.Path == "/healthz" {
+		return true
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		switch r.URL.Path {
+		case "/", "/index.html", "/favicon.ico":
+			return true
+		}
+	}
+	return false
+}
+
 // TenantAuth resolves tenant identity via Bearer API key (strict when apiKeys is non-empty)
 // or X-Tenant-ID header (dev mode, defaulting to "default").
 func TenantAuth(apiKeys map[string]string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/healthz" {
+			if isPublicRequest(r) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -111,7 +124,7 @@ func (rl *TenantRateLimiter) limiterFor(tenantID string) *rate.Limiter {
 
 func (rl *TenantRateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
+		if isPublicRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}

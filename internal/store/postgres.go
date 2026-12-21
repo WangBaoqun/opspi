@@ -100,6 +100,46 @@ func (p *PGStore) GetIncident(ctx context.Context, tenantID, id string) (Inciden
 	return inc, nil
 }
 
+func (p *PGStore) ListIncidents(ctx context.Context, tenantID string, limit int) ([]Incident, error) {
+	limit = normalizeListLimit(limit)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if tenantID != "" {
+		const q = `
+			SELECT id, tenant_id, alert_fingerprint, alert_name, service, severity, summary, status, phase,
+			       active_node_id, total_tokens, result_json, error_message, created_at, updated_at
+			FROM incidents
+			WHERE tenant_id = $1
+			ORDER BY created_at DESC
+			LIMIT $2`
+		rows, err = p.pool.Query(ctx, q, tenantID, limit)
+	} else {
+		const q = `
+			SELECT id, tenant_id, alert_fingerprint, alert_name, service, severity, summary, status, phase,
+			       active_node_id, total_tokens, result_json, error_message, created_at, updated_at
+			FROM incidents
+			ORDER BY created_at DESC
+			LIMIT $1`
+		rows, err = p.pool.Query(ctx, q, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]Incident, 0)
+	for rows.Next() {
+		inc, err := scanIncident(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, inc)
+	}
+	return out, rows.Err()
+}
+
 func (p *PGStore) UpdateIncidentState(ctx context.Context, id, status, phase string, activeNodeID *string, resultJSON json.RawMessage, errMsg string) error {
 	var resParam any
 	if len(resultJSON) > 0 {

@@ -76,9 +76,10 @@ func main() {
 	sched := scheduler.New(st, bus, mgr, 8)
 
 	apiSrv := api.NewServer(st, bus, sched, api.Config{
-		APIKeys:   middleware.ParseAPIKeys(os.Getenv("OPSPI_API_KEYS")),
-		RateRPS:   envFloat("OPSPI_RATE_RPS", 20),
-		RateBurst: envInt("OPSPI_RATE_BURST", 40),
+		APIKeys:    middleware.ParseAPIKeys(os.Getenv("OPSPI_API_KEYS")),
+		RateRPS:    envFloat("OPSPI_RATE_RPS", 20),
+		RateBurst:  envInt("OPSPI_RATE_BURST", 40),
+		LabBaseURL: labURL,
 	})
 
 	srv := &http.Server{

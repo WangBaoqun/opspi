@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"sync"
 	"time"
 
@@ -70,6 +71,30 @@ func (m *MemoryStore) GetIncident(_ context.Context, tenantID, id string) (Incid
 		return Incident{}, ErrForbidden
 	}
 	return inc, nil
+}
+
+func (m *MemoryStore) ListIncidents(_ context.Context, tenantID string, limit int) ([]Incident, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	limit = normalizeListLimit(limit)
+	out := make([]Incident, 0)
+	for _, inc := range m.incidents {
+		if tenantID != "" && inc.TenantID != tenantID {
+			continue
+		}
+		out = append(out, inc)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func (m *MemoryStore) UpdateIncidentState(_ context.Context, id, status, phase string, activeNodeID *string, resultJSON json.RawMessage, errMsg string) error {

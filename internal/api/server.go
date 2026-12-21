@@ -1,40 +1,80 @@
 package api
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/opspi/opspi/internal/eventbus"
+	"github.com/opspi/opspi/internal/gateway"
 	"github.com/opspi/opspi/internal/middleware"
 	"github.com/opspi/opspi/internal/scheduler"
 	"github.com/opspi/opspi/internal/store"
 )
 
+const (
+	defaultLabBaseURL      = "http://127.0.0.1:8081"
+	defaultLabOrderURL     = "http://127.0.0.1:8082"
+	defaultLabInventoryURL = "http://127.0.0.1:8083"
+	labProbeTimeout        = 1500 * time.Millisecond
+	labCheckoutTimeout     = 4 * time.Second
+	maxCheckoutBodyBytes   = 512
+)
+
 type Server struct {
-	handler   http.Handler
-	store     store.Store
-	bus       eventbus.EventBus
-	scheduler *scheduler.Scheduler
+	handler         http.Handler
+	store           store.Store
+	bus             eventbus.EventBus
+	scheduler       *scheduler.Scheduler
+	labBaseURL      string
+	labOrderURL     string
+	labInventoryURL string
 }
 
 type Config struct {
-	APIKeys   map[string]string
-	RateRPS   float64
-	RateBurst int
+	APIKeys         map[string]string
+	RateRPS         float64
+	RateBurst       int
+	LabBaseURL      string
+	LabOrderURL     string
+	LabInventoryURL string
+	UIHandler       http.Handler
 }
 
 func NewServer(st store.Store, bus eventbus.EventBus, sched *scheduler.Scheduler, cfg Config) *Server {
+	labBase := strings.TrimRight(strings.TrimSpace(cfg.LabBaseURL), "/")
+	if labBase == "" {
+		labBase = defaultLabBaseURL
+	}
+	labOrder := strings.TrimRight(strings.TrimSpace(cfg.LabOrderURL), "/")
+	if labOrder == "" {
+		labOrder = defaultLabOrderURL
+	}
+	labInventory := strings.TrimRight(strings.TrimSpace(cfg.LabInventoryURL), "/")
+	if labInventory == "" {
+		labInventory = defaultLabInventoryURL
+	}
+
 	s := &Server{
-		store:     st,
-		bus:       bus,
-		scheduler: sched,
+		store:           st,
+		bus:             bus,
+		scheduler:       sched,
+		labBaseURL:      labBase,
+		labOrderURL:     labOrder,
+		labInventoryURL: labInventory,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/incidents", s.handleListIncidents)
 	mux.HandleFunc("POST /api/v1/incidents", s.handleCreateIncident)
 	mux.HandleFunc("GET /api/v1/incidents/{id}", s.handleGetIncident)
 	mux.HandleFunc("GET /api/v1/incidents/{id}/events", s.handleIncidentEventsSSE)
@@ -42,6 +82,22 @@ func NewServer(st store.Store, bus eventbus.EventBus, sched *scheduler.Scheduler
 	mux.HandleFunc("GET /api/v1/incidents/{id}/artifacts/{artifact_id}", s.handleGetArtifact)
 	mux.HandleFunc("POST /api/v1/incidents/{id}/cancel", s.handleCancelIncident)
 	mux.HandleFunc("POST /api/v1/approvals/{id}/decision", s.handleApprovalDecision)
+	mux.HandleFunc("GET /api/v1/lab/status", s.handleLabStatus)
+	mux.HandleFunc("POST /api/v1/lab/fault", s.handleLabFault)
+
+	if cfg.UIHandler != nil {
+		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+				return
+			}
+			cfg.UIHandler.ServeHTTP(w, r)
+		})
+	} else {
+		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "console ui not mounted"})
+		})
+	}
 
 	rl := middleware.NewTenantRateLimiter(cfg.RateRPS, cfg.RateBurst)
 	s.handler = middleware.TenantAuth(cfg.APIKeys)(rl.Middleware(mux))
@@ -259,6 +315,303 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"approval": updated,
 	})
+}
+
+func (s *Server) handleListIncidents(w http.ResponseWriter, r *http.Request) {
+	tenantID := middleware.TenantFromContext(r.Context())
+	limit := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid limit parameter"})
+			return
+		}
+		limit = n
+	}
+
+	list, err := s.store.ListIncidents(r.Context(), tenantID, limit)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if list == nil {
+		list = []store.Incident{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":     len(list),
+		"incidents": list,
+	})
+}
+
+type labServiceTarget struct {
+	name string
+	url  string
+}
+
+func (s *Server) labServiceTargets() []labServiceTarget {
+	return []labServiceTarget{
+		{name: "gateway", url: s.labBaseURL},
+		{name: "order", url: s.labOrderURL},
+		{name: "inventory", url: s.labInventoryURL},
+	}
+}
+
+func (s *Server) labServiceURL(service string) string {
+	switch service {
+	case "order":
+		return s.labOrderURL
+	case "inventory":
+		return s.labInventoryURL
+	default:
+		return s.labBaseURL
+	}
+}
+
+type labServiceStatus struct {
+	Service      string  `json:"service"`
+	Reachable    bool    `json:"reachable"`
+	Status       string  `json:"status"`
+	RequestCount int64   `json:"request_count"`
+	ErrorCount   int64   `json:"error_count"`
+	AvgLatencyMs float64 `json:"avg_latency_ms"`
+	Error        string  `json:"error"`
+}
+
+func (s *Server) handleLabStatus(w http.ResponseWriter, r *http.Request) {
+	targets := s.labServiceTargets()
+	results := make([]labServiceStatus, len(targets))
+	client := &http.Client{Timeout: labProbeTimeout}
+
+	var wg sync.WaitGroup
+	for i, tgt := range targets {
+		wg.Add(1)
+		go func(idx int, t labServiceTarget) {
+			defer wg.Done()
+			results[idx] = probeLabService(r.Context(), client, t)
+		}(i, tgt)
+	}
+	wg.Wait()
+
+	labReachable := false
+	for _, svc := range results {
+		if svc.Reachable {
+			labReachable = true
+			break
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lab_reachable": labReachable,
+		"services":      results,
+	})
+}
+
+func probeLabService(parentCtx context.Context, client *http.Client, target labServiceTarget) labServiceStatus {
+	st := labServiceStatus{
+		Service: target.name,
+		Status:  "unreachable",
+	}
+
+	hCtx, hCancel := context.WithTimeout(parentCtx, labProbeTimeout)
+	defer hCancel()
+	hReq, err := http.NewRequestWithContext(hCtx, http.MethodGet, target.url+"/healthz", nil)
+	if err != nil {
+		st.Error = err.Error()
+		return st
+	}
+	hResp, err := client.Do(hReq)
+	if err != nil {
+		st.Error = err.Error()
+		return st
+	}
+	hBody, _ := io.ReadAll(io.LimitReader(hResp.Body, 4096))
+	hResp.Body.Close()
+
+	st.Reachable = true
+	if hResp.StatusCode >= 400 {
+		st.Status = fmt.Sprintf("http_%d", hResp.StatusCode)
+		st.Error = strings.TrimSpace(string(hBody))
+	} else {
+		var hData struct {
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(hBody, &hData); err == nil && hData.Status != "" {
+			st.Status = hData.Status
+		} else {
+			st.Status = "ok"
+		}
+	}
+
+	mCtx, mCancel := context.WithTimeout(parentCtx, labProbeTimeout)
+	defer mCancel()
+	mReq, err := http.NewRequestWithContext(mCtx, http.MethodGet, target.url+"/debug/metrics", nil)
+	if err != nil {
+		if st.Error == "" {
+			st.Error = err.Error()
+		}
+		return st
+	}
+	mResp, err := client.Do(mReq)
+	if err != nil {
+		if st.Error == "" {
+			st.Error = err.Error()
+		}
+		return st
+	}
+	mBody, _ := io.ReadAll(io.LimitReader(mResp.Body, 16*1024))
+	mResp.Body.Close()
+
+	if mResp.StatusCode >= 400 {
+		if st.Error == "" {
+			st.Error = fmt.Sprintf("metrics returned %d: %s", mResp.StatusCode, strings.TrimSpace(string(mBody)))
+		}
+		return st
+	}
+
+	var mData struct {
+		RequestCount int64   `json:"request_count"`
+		ErrorCount   int64   `json:"error_count"`
+		AvgLatencyMs float64 `json:"avg_latency_ms"`
+	}
+	if err := json.Unmarshal(mBody, &mData); err != nil {
+		if st.Error == "" {
+			st.Error = "invalid metrics json: " + err.Error()
+		}
+		return st
+	}
+	st.RequestCount = mData.RequestCount
+	st.ErrorCount = mData.ErrorCount
+	st.AvgLatencyMs = mData.AvgLatencyMs
+	return st
+}
+
+type labFaultRequest struct {
+	Fault           string `json:"fault"`
+	TriggerCheckout bool   `json:"trigger_checkout"`
+}
+
+type labFaultResponse struct {
+	OK                bool   `json:"ok"`
+	LabReachable      bool   `json:"lab_reachable"`
+	Fault             string `json:"fault"`
+	TargetService     string `json:"target_service"`
+	CheckoutTriggered bool   `json:"checkout_triggered"`
+	CheckoutStatus    int    `json:"checkout_status"`
+	CheckoutLatencyMs int64  `json:"checkout_latency_ms"`
+	CheckoutBody      string `json:"checkout_body"`
+	Error             string `json:"error"`
+}
+
+func resolveFaultTarget(fault string) (string, bool) {
+	switch fault {
+	case "slow_sql", "code_500", "conn_pool":
+		return "order", true
+	case "redis_timeout":
+		return "inventory", true
+	case "bad_config":
+		return "gateway", true
+	case "reset":
+		return "all", true
+	default:
+		return "", false
+	}
+}
+
+func (s *Server) handleLabFault(w http.ResponseWriter, r *http.Request) {
+	var req labFaultRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload: " + err.Error()})
+		return
+	}
+
+	fault := strings.TrimSpace(strings.ToLower(req.Fault))
+	targetService, valid := resolveFaultTarget(fault)
+	if !valid {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "unknown fault; must be one of slow_sql, code_500, conn_pool, redis_timeout, bad_config, reset",
+		})
+		return
+	}
+
+	var targets []labServiceTarget
+	if targetService == "all" {
+		targets = s.labServiceTargets()
+	} else {
+		targets = []labServiceTarget{{name: targetService, url: s.labServiceURL(targetService)}}
+	}
+
+	faultClient := &http.Client{Timeout: labProbeTimeout}
+	payload, _ := json.Marshal(map[string]string{"fault": fault})
+
+	respBody := labFaultResponse{
+		OK:            true,
+		Fault:         fault,
+		TargetService: targetService,
+	}
+
+	var errs []string
+	for _, tgt := range targets {
+		fCtx, fCancel := context.WithTimeout(r.Context(), labProbeTimeout)
+		fReq, err := http.NewRequestWithContext(fCtx, http.MethodPost, tgt.url+"/debug/fault", bytes.NewReader(payload))
+		if err != nil {
+			fCancel()
+			respBody.OK = false
+			errs = append(errs, fmt.Sprintf("%s: %v", tgt.name, err))
+			continue
+		}
+		fReq.Header.Set("Content-Type", "application/json")
+		fResp, err := faultClient.Do(fReq)
+		if err != nil {
+			fCancel()
+			respBody.OK = false
+			errs = append(errs, fmt.Sprintf("%s: %v", tgt.name, err))
+			continue
+		}
+		b, _ := io.ReadAll(io.LimitReader(fResp.Body, 4096))
+		fResp.Body.Close()
+		fCancel()
+
+		respBody.LabReachable = true
+		if fResp.StatusCode >= 400 {
+			respBody.OK = false
+			errs = append(errs, fmt.Sprintf("%s: http %d: %s", tgt.name, fResp.StatusCode, strings.TrimSpace(string(b))))
+		}
+	}
+
+	if req.TriggerCheckout {
+		respBody.CheckoutTriggered = true
+		cClient := &http.Client{Timeout: labCheckoutTimeout}
+		cCtx, cCancel := context.WithTimeout(r.Context(), labCheckoutTimeout)
+		cReq, err := http.NewRequestWithContext(cCtx, http.MethodGet, s.labBaseURL+"/api/checkout", nil)
+		start := time.Now()
+		if err != nil {
+			respBody.OK = false
+			errs = append(errs, "checkout: "+err.Error())
+		} else {
+			cResp, err := cClient.Do(cReq)
+			respBody.CheckoutLatencyMs = time.Since(start).Milliseconds()
+			if err != nil {
+				respBody.OK = false
+				errs = append(errs, "checkout: "+err.Error())
+			} else {
+				raw, _ := io.ReadAll(io.LimitReader(cResp.Body, maxCheckoutBodyBytes+1))
+				cResp.Body.Close()
+				respBody.LabReachable = true
+				respBody.CheckoutStatus = cResp.StatusCode
+				redacted := gateway.RedactSecrets(strings.TrimSpace(string(raw)))
+				if len(redacted) > maxCheckoutBodyBytes {
+					redacted = redacted[:maxCheckoutBodyBytes] + "..."
+				}
+				respBody.CheckoutBody = redacted
+			}
+		}
+		cCancel()
+	}
+
+	if len(errs) > 0 {
+		respBody.Error = strings.Join(errs, "; ")
+	}
+	writeJSON(w, http.StatusOK, respBody)
 }
 
 func writeStoreError(w http.ResponseWriter, err error) {

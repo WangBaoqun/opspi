@@ -90,9 +90,25 @@ type ToolArtifact struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+const (
+	defaultListLimit = 50
+	maxListLimit     = 200
+)
+
+func normalizeListLimit(limit int) int {
+	if limit <= 0 {
+		return defaultListLimit
+	}
+	if limit > maxListLimit {
+		return maxListLimit
+	}
+	return limit
+}
+
 type Store interface {
 	CreateOrReuseActiveIncident(ctx context.Context, inc Incident) (Incident, bool, error)
 	GetIncident(ctx context.Context, tenantID, id string) (Incident, error)
+	ListIncidents(ctx context.Context, tenantID string, limit int) ([]Incident, error)
 	UpdateIncidentState(ctx context.Context, id, status, phase string, activeNodeID *string, resultJSON json.RawMessage, errMsg string) error
 
 	AppendSessionNode(ctx context.Context, node SessionNode) (SessionNode, error)
