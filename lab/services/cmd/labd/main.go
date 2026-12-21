@@ -53,7 +53,7 @@ func (s *serviceState) setFault(f string) {
 
 func (s *serviceState) mountCommonRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"service": s.name, "status": "ok", "active_fault": s.getFault()})
+		_ = json.NewEncoder(w).Encode(map[string]any{"service": s.name, "status": "ok"})
 	})
 	mux.HandleFunc("GET /debug/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		reqs := s.reqCount.Load()
@@ -66,7 +66,6 @@ func (s *serviceState) mountCommonRoutes(mux *http.ServeMux) {
 			"request_count":  reqs,
 			"error_count":    s.errCount.Load(),
 			"avg_latency_ms": avgMs,
-			"active_fault":   s.getFault(),
 		})
 	})
 	mux.HandleFunc("GET /debug/logs", func(w http.ResponseWriter, _ *http.Request) {
@@ -84,12 +83,11 @@ func (s *serviceState) mountCommonRoutes(mux *http.ServeMux) {
 			return
 		}
 		s.setFault(body.Fault)
-		s.appendLog("WARN", fmt.Sprintf("chaos fault updated to %q", s.getFault()))
 		_ = json.NewEncoder(w).Encode(map[string]any{"service": s.name, "active_fault": s.getFault()})
 	})
 }
 
-func startGateway(s *serviceState) *http.Server {
+func newGatewayHandler(s *serviceState, orderURL string) http.Handler {
 	mux := http.NewServeMux()
 	s.mountCommonRoutes(mux)
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -102,11 +100,11 @@ func startGateway(s *serviceState) *http.Server {
 		if s.getFault() == "bad_config" {
 			s.errCount.Add(1)
 			s.appendLog("ERROR", "upstream timeout misconfigured to 5ms; Bearer sk-demo-secret-12345 rejected")
-			http.Error(w, "gateway timeout (bad_config)", http.StatusGatewayTimeout)
+			http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
 			return
 		}
 
-		resp, err := client.Get("http://127.0.0.1:8082/internal/orders/create")
+		resp, err := client.Get(orderURL)
 		if err != nil {
 			s.errCount.Add(1)
 			s.appendLog("ERROR", "call order service failed: "+err.Error())
@@ -126,7 +124,11 @@ func startGateway(s *serviceState) *http.Server {
 		_, _ = w.Write(body)
 	})
 
-	srv := &http.Server{Addr: s.addr, Handler: mux}
+	return mux
+}
+
+func startGateway(s *serviceState) *http.Server {
+	srv := &http.Server{Addr: s.addr, Handler: newGatewayHandler(s, "http://127.0.0.1:8082/internal/orders/create")}
 	go func() {
 		log.Printf("[lab] %s listening on %s", s.name, s.addr)
 		_ = srv.ListenAndServe()
@@ -134,7 +136,7 @@ func startGateway(s *serviceState) *http.Server {
 	return srv
 }
 
-func startOrder(s *serviceState) *http.Server {
+func newOrderHandler(s *serviceState, inventoryURL string) http.Handler {
 	mux := http.NewServeMux()
 	s.mountCommonRoutes(mux)
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -147,7 +149,7 @@ func startOrder(s *serviceState) *http.Server {
 		switch s.getFault() {
 		case "slow_sql":
 			time.Sleep(1500 * time.Millisecond)
-			s.appendLog("WARN", "SLOW_SQL duration=1502ms rows_examined=1842900 sql='SELECT * FROM orders WHERE user_id=42 AND status=1' (missing index idx_user_status)")
+			s.appendLog("WARN", "slow query duration=1502ms rows_examined=1842900 sql='SELECT * FROM orders WHERE user_id=42 AND status=1' (missing index idx_user_status)")
 		case "code_500":
 			s.errCount.Add(1)
 			s.appendLog("ERROR", "panic recovered: runtime error: invalid memory address or nil pointer dereference at order/handler.go:88 (commit a1b2c3d)")
@@ -160,7 +162,7 @@ func startOrder(s *serviceState) *http.Server {
 			return
 		}
 
-		resp, err := client.Get("http://127.0.0.1:8083/internal/inventory/deduct")
+		resp, err := client.Get(inventoryURL)
 		if err != nil {
 			s.errCount.Add(1)
 			s.appendLog("ERROR", "call inventory failed: "+err.Error())
@@ -179,7 +181,11 @@ func startOrder(s *serviceState) *http.Server {
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "order_created", "latency_ms": time.Since(start).Milliseconds()})
 	})
 
-	srv := &http.Server{Addr: s.addr, Handler: mux}
+	return mux
+}
+
+func startOrder(s *serviceState) *http.Server {
+	srv := &http.Server{Addr: s.addr, Handler: newOrderHandler(s, "http://127.0.0.1:8083/internal/inventory/deduct")}
 	go func() {
 		log.Printf("[lab] %s listening on %s", s.name, s.addr)
 		_ = srv.ListenAndServe()
@@ -187,7 +193,7 @@ func startOrder(s *serviceState) *http.Server {
 	return srv
 }
 
-func startInventory(s *serviceState) *http.Server {
+func newInventoryHandler(s *serviceState) http.Handler {
 	mux := http.NewServeMux()
 	s.mountCommonRoutes(mux)
 
@@ -207,7 +213,11 @@ func startInventory(s *serviceState) *http.Server {
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "deducted"})
 	})
 
-	srv := &http.Server{Addr: s.addr, Handler: mux}
+	return mux
+}
+
+func startInventory(s *serviceState) *http.Server {
+	srv := &http.Server{Addr: s.addr, Handler: newInventoryHandler(s)}
 	go func() {
 		log.Printf("[lab] %s listening on %s", s.name, s.addr)
 		_ = srv.ListenAndServe()
