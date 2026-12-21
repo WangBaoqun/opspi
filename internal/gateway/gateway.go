@@ -1,0 +1,439 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/opspi/opspi/internal/eventbus"
+	"github.com/opspi/opspi/internal/store"
+)
+
+var (
+	ErrApprovalRequired = errors.New("high-risk write tool requires human approval")
+	ErrApprovalExpired  = errors.New("human approval timed out")
+	ErrBackpressure     = errors.New("tool concurrency limit reached; use smaller batches")
+
+	secretPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)(bearer\s+)[a-z0-9\-._~+/]+=*`),
+		regexp.MustCompile(`(?i)(api[_-]?key|password|passwd|secret|token)\s*[:=]\s*["']?[^\s"',}]+["']?`),
+	}
+)
+
+// ToolExecutor executes controlled domain tools on behalf of the untrusted Pi Sidecar.
+type ToolExecutor interface {
+	Execute(ctx context.Context, incidentID, toolCallID, toolName, risk string, args json.RawMessage) (any, error)
+}
+
+// Gateway enforces credential isolation, concurrency backpressure, risk policy,
+// human-in-the-loop approval suspension, automatic artifact offloading, and PII/secret redaction.
+type Gateway struct {
+	labBaseURL      string
+	httpClient      *http.Client
+	sem             chan struct{}
+	store           store.Store
+	bus             eventbus.EventBus
+	approvalTimeout time.Duration
+	maxInlineBytes  int
+}
+
+type Option func(*Gateway)
+
+func WithApprovalBackend(st store.Store, bus eventbus.EventBus, timeout time.Duration) Option {
+	return func(g *Gateway) {
+		g.store = st
+		g.bus = bus
+		if timeout > 0 {
+			g.approvalTimeout = timeout
+		}
+	}
+}
+
+func WithMaxInlineBytes(n int) Option {
+	return func(g *Gateway) {
+		if n > 0 {
+			g.maxInlineBytes = n
+		}
+	}
+}
+
+func New(labBaseURL string, maxConcurrent int, opts ...Option) *Gateway {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 4
+	}
+	g := &Gateway{
+		labBaseURL:      strings.TrimRight(labBaseURL, "/"),
+		httpClient:      &http.Client{Timeout: 5 * time.Second},
+		sem:             make(chan struct{}, maxConcurrent),
+		approvalTimeout: 5 * time.Minute,
+		maxInlineBytes:  2048,
+	}
+	for _, opt := range opts {
+		opt(g)
+	}
+	return g
+}
+
+func RedactSecrets(input string) string {
+	out := input
+	for _, re := range secretPatterns {
+		out = re.ReplaceAllString(out, "[REDACTED]")
+	}
+	return out
+}
+
+func (g *Gateway) Execute(ctx context.Context, incidentID, toolCallID, toolName, risk string, args json.RawMessage) (any, error) {
+	// 1. Risk gate & human-in-the-loop approval state machine.
+	if risk == "write_high_risk" || isWriteTool(toolName) {
+		return g.handleHighRiskTool(ctx, incidentID, toolCallID, toolName, args)
+	}
+
+	// 2. Concurrency backpressure (similar to Lexora's maxPendingToolCalls).
+	select {
+	case g.sem <- struct{}{}:
+		defer func() { <-g.sem }()
+	default:
+		return nil, ErrBackpressure
+	}
+
+	// 3. Dispatch read-only AIOps tools.
+	var (
+		res any
+		err error
+	)
+	switch toolName {
+	case "query_metrics":
+		res, err = g.fetchLabEndpoint(ctx, "/debug/metrics", args)
+	case "query_logs":
+		res, err = g.fetchLabEndpoint(ctx, "/debug/logs", args)
+	case "check_service_health":
+		res, err = g.fetchLabEndpoint(ctx, "/healthz", args)
+	case "git_recent_commits":
+		res, err = g.gitRecentCommits(ctx)
+	case "read_artifact":
+		return g.readArtifact(ctx, incidentID, args)
+	default:
+		return nil, fmt.Errorf("unknown tool: %s", toolName)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// 4. Redact secrets before returning tool output to LLM context.
+	raw, _ := json.Marshal(res)
+	redacted := RedactSecrets(string(raw))
+
+	// 5. Automatic artifact offloading when payload exceeds maxInlineBytes.
+	if g.store != nil && g.maxInlineBytes > 0 && len(redacted) > g.maxInlineBytes {
+		return g.offloadPayload(ctx, incidentID, toolCallID, toolName, redacted)
+	}
+
+	var clean any
+	if err := json.Unmarshal([]byte(redacted), &clean); err != nil {
+		return redacted, nil
+	}
+	return clean, nil
+}
+
+func (g *Gateway) offloadPayload(ctx context.Context, incidentID, toolCallID, toolName, redacted string) (any, error) {
+	highlights := extractAnomalyHighlights(redacted, 6)
+	previewLen := 400
+	if len(redacted) < previewLen {
+		previewLen = len(redacted)
+	}
+	summary := fmt.Sprintf("tool=%s bytes=%d anomalies=%d preview=%s", toolName, len(redacted), len(highlights), redacted[:previewLen])
+
+	saved, err := g.store.SaveArtifact(ctx, store.ToolArtifact{
+		IncidentID:  incidentID,
+		ToolCallID:  toolCallID,
+		SummaryText: summary,
+	}, redacted)
+	if err != nil {
+		// Fall back to returning truncated inline content if artifact persistence fails.
+		return map[string]any{"truncated": true, "preview": redacted[:previewLen]}, nil
+	}
+
+	return map[string]any{
+		"offloaded":          true,
+		"artifact_id":        saved.ID,
+		"tool":               toolName,
+		"original_bytes":     saved.ByteSize,
+		"anomaly_highlights": highlights,
+		"preview":            redacted[:previewLen],
+		"hint":               fmt.Sprintf("Output exceeded %d bytes and was offloaded. Call read_artifact(artifact_id=%q, offset, limit) to inspect details.", g.maxInlineBytes, saved.ID),
+	}, nil
+}
+
+func (g *Gateway) readArtifact(ctx context.Context, incidentID string, args json.RawMessage) (any, error) {
+	if g.store == nil {
+		return nil, errors.New("artifact store not configured")
+	}
+	var p struct {
+		ArtifactID string `json:"artifact_id"`
+		Offset     int    `json:"offset"`
+		Limit      int    `json:"limit"`
+	}
+	if err := json.Unmarshal(args, &p); err != nil || p.ArtifactID == "" {
+		return nil, errors.New("artifact_id is required")
+	}
+	if p.Offset < 0 {
+		p.Offset = 0
+	}
+	if p.Limit <= 0 || p.Limit > 4096 {
+		p.Limit = 1024
+	}
+
+	a, err := g.store.GetArtifact(ctx, "", incidentID, p.ArtifactID)
+	if err != nil {
+		return nil, err
+	}
+	total := len(a.RawContent)
+	if p.Offset > total {
+		p.Offset = total
+	}
+	end := p.Offset + p.Limit
+	if end > total {
+		end = total
+	}
+	return map[string]any{
+		"artifact_id": a.ID,
+		"offset":      p.Offset,
+		"limit":       p.Limit,
+		"total_bytes": total,
+		"has_more":    end < total,
+		"chunk":       a.RawContent[p.Offset:end],
+	}, nil
+}
+
+func extractAnomalyHighlights(raw string, maxLines int) []string {
+	var out []string
+	// Split across common JSON string boundaries or newlines to surface anomaly snippets.
+	segments := strings.FieldsFunc(raw, func(r rune) bool { return r == '\n' || r == '"' })
+	for _, seg := range segments {
+		s := strings.TrimSpace(seg)
+		if len(s) < 12 {
+			continue
+		}
+		upper := strings.ToUpper(s)
+		if strings.Contains(upper, "ERROR") ||
+			strings.Contains(upper, "WARN") ||
+			strings.Contains(upper, "SLOW_SQL") ||
+			strings.Contains(upper, "PANIC") ||
+			strings.Contains(upper, "TIMEOUT") ||
+			strings.Contains(upper, "EXHAUSTED") {
+			if len(s) > 220 {
+				s = s[:220] + "..."
+			}
+			out = append(out, s)
+			if len(out) >= maxLines {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (g *Gateway) handleHighRiskTool(ctx context.Context, incidentID, toolCallID, toolName string, args json.RawMessage) (any, error) {
+	// If no approval backend is configured (e.g. Week 1 lightweight unit test), block immediately.
+	if g.store == nil || g.bus == nil {
+		return map[string]any{
+			"status":  "waiting_approval",
+			"message": fmt.Sprintf("Tool %q is marked write_high_risk and blocked pending human approval.", toolName),
+		}, ErrApprovalRequired
+	}
+
+	inc, err := g.store.GetIncident(ctx, "", incidentID)
+	if err != nil {
+		return nil, fmt.Errorf("load incident for approval: %w", err)
+	}
+
+	approval, err := g.store.CreateApproval(ctx, store.ToolApproval{
+		IncidentID: incidentID,
+		TenantID:   inc.TenantID,
+		ToolCallID: toolCallID,
+		ToolName:   toolName,
+		ArgsJSON:   args,
+		RiskLevel:  "write_high_risk",
+		Status:     store.ApprovalPending,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create approval: %w", err)
+	}
+
+	_ = g.store.UpdateIncidentState(ctx, incidentID, store.StatusWaitingApproval, "remediate", nil, nil, "")
+	payload, _ := json.Marshal(approval)
+	_, _ = g.bus.Publish(ctx, incidentID, eventbus.StreamEvent{
+		Type:    "approval_required",
+		Phase:   "remediate",
+		Delta:   fmt.Sprintf("高危写操作 %s 需要人工审批 (approval_id=%s)", toolName, approval.ID),
+		Payload: payload,
+	})
+
+	waitCtx, cancel := context.WithTimeout(ctx, g.approvalTimeout)
+	defer cancel()
+
+	decision, err := g.bus.WaitDecision(waitCtx, approval.ID)
+	if err != nil {
+		if ctx.Err() != nil {
+			_, _ = g.store.DecideApproval(context.Background(), "", approval.ID, store.ApprovalCancelled, "system", "incident cancelled")
+			return nil, ctx.Err()
+		}
+		_, _ = g.store.DecideApproval(context.Background(), "", approval.ID, store.ApprovalExpired, "system", "approval timeout")
+		_ = g.store.UpdateIncidentState(context.Background(), incidentID, store.StatusRunning, "", nil, nil, "")
+		return map[string]any{
+			"status":      "approval_expired",
+			"approval_id": approval.ID,
+			"message":     "Approval timed out; do not execute remediation without confirmation.",
+		}, ErrApprovalExpired
+	}
+
+	switch decision.Status {
+	case store.ApprovalCancelled:
+		return nil, context.Canceled
+
+	case store.ApprovalRejected:
+		_ = g.store.UpdateIncidentState(ctx, incidentID, store.StatusRunning, "", nil, nil, "")
+		return map[string]any{
+			"status":      "rejected_by_human",
+			"approval_id": approval.ID,
+			"reviewer":    decision.Reviewer,
+			"reason":      decision.Reason,
+			"instruction": "Human rejected this write action. Propose a safer or alternative remediation plan.",
+		}, nil
+
+	case store.ApprovalApproved:
+		_ = g.store.UpdateIncidentState(ctx, incidentID, store.StatusRunning, "", nil, nil, "")
+		return g.executeApprovedWriteTool(ctx, approval.ID, toolName, args)
+
+	default:
+		return nil, fmt.Errorf("unexpected approval status: %s", decision.Status)
+	}
+}
+
+func (g *Gateway) executeApprovedWriteTool(ctx context.Context, approvalID, toolName string, args json.RawMessage) (any, error) {
+	// For k8s_rollback / k8s_restart, trigger real fault reset on the local microservice lab!
+	var parsed struct {
+		Deployment string `json:"deployment"`
+		Service    string `json:"service"`
+		Revision   int    `json:"revision"`
+	}
+	_ = json.Unmarshal(args, &parsed)
+	targetSvc := parsed.Deployment
+	if targetSvc == "" {
+		targetSvc = parsed.Service
+	}
+
+	targetURL := g.serviceBaseURL(targetSvc) + "/debug/fault"
+	body, _ := json.Marshal(map[string]string{"fault": "reset"})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := g.httpClient.Do(req)
+	labHealed := false
+	labResp := ""
+	if err == nil {
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		labResp = string(b)
+		labHealed = resp.StatusCode < 300
+	} else {
+		labResp = err.Error()
+	}
+
+	return map[string]any{
+		"status":      "executed",
+		"approval_id": approvalID,
+		"tool":        toolName,
+		"target":      targetSvc,
+		"revision":    parsed.Revision,
+		"lab_healed":  labHealed,
+		"lab_detail":  labResp,
+	}, nil
+}
+
+func isWriteTool(name string) bool {
+	return strings.HasPrefix(name, "k8s_rollback") ||
+		strings.HasPrefix(name, "k8s_restart") ||
+		strings.HasPrefix(name, "db_exec")
+}
+
+func (g *Gateway) serviceBaseURL(service string) string {
+	switch service {
+	case "order":
+		return "http://127.0.0.1:8082"
+	case "inventory":
+		return "http://127.0.0.1:8083"
+	default:
+		if g.labBaseURL != "" {
+			return g.labBaseURL
+		}
+		return "http://127.0.0.1:8081"
+	}
+}
+
+func (g *Gateway) fetchLabEndpoint(ctx context.Context, path string, args json.RawMessage) (any, error) {
+	var parsed struct {
+		Service string `json:"service"`
+	}
+	_ = json.Unmarshal(args, &parsed)
+
+	base := g.serviceBaseURL(parsed.Service)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		return map[string]any{
+			"service":   parsed.Service,
+			"endpoint":  base + path,
+			"reachable": false,
+			"error":     err.Error(),
+		}, nil
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	var decoded any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return map[string]any{
+			"service":     parsed.Service,
+			"status_code": resp.StatusCode,
+			"raw":         string(body),
+		}, nil
+	}
+	return map[string]any{
+		"service":     parsed.Service,
+		"status_code": resp.StatusCode,
+		"data":        decoded,
+	}, nil
+}
+
+func (g *Gateway) gitRecentCommits(ctx context.Context) (any, error) {
+	cmd := exec.CommandContext(ctx, "git", "log", "-n", "5", "--oneline")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return map[string]any{
+			"available": false,
+			"note":      "git repo not initialized yet; returning mock deploy metadata",
+			"recent_deploys": []map[string]string{
+				{"commit": "a1b2c3d", "service": "order", "message": "feat(order): remove composite index on user_id_status for migration"},
+			},
+		}, nil
+	}
+	return map[string]any{
+		"available": true,
+		"commits":   strings.Split(strings.TrimSpace(string(out)), "\n"),
+	}, nil
+}

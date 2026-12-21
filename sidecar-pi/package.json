@@ -1,0 +1,14 @@
+{
+  "name": "@opspi/sidecar-pi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/rpc-bridge.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "typebox": "^1.0.0"
+  }
+}

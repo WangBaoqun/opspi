@@ -1,0 +1,19 @@
+# Week 2 Infrastructure Compose (PostgreSQL + Redis + Prometheus + Loki)
+# Run with: docker compose -f lab/docker-compose.yml up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: opspi
+      POSTGRES_PASSWORD: opspi_dev_password
+      POSTGRES_DB: opspi
+    ports:
+      - "5432:5432"
+    volumes:
+      - ../migrations:/docker-entrypoint-initdb.d:ro
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"

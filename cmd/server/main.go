@@ -1,0 +1,136 @@
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/opspi/opspi/internal/api"
+	"github.com/opspi/opspi/internal/eventbus"
+	"github.com/opspi/opspi/internal/gateway"
+	"github.com/opspi/opspi/internal/middleware"
+	"github.com/opspi/opspi/internal/scheduler"
+	"github.com/opspi/opspi/internal/sidecar"
+	"github.com/opspi/opspi/internal/store"
+)
+
+func main() {
+	ctx := context.Background()
+
+	addr := envOr("OPSPI_ADDR", ":8090")
+	labURL := envOr("OPSPI_LAB_URL", "http://127.0.0.1:8081")
+	sidecarScript := envOr("OPSPI_SIDECAR_SCRIPT", filepath.Join("sidecar-pi", "src", "rpc-bridge.mjs"))
+	pgDSN := os.Getenv("OPSPI_PG_DSN")
+	redisAddr := os.Getenv("OPSPI_REDIS_ADDR")
+	redisPass := os.Getenv("OPSPI_REDIS_PASSWORD")
+	approvalTimeout := envDuration("OPSPI_APPROVAL_TIMEOUT", 5*time.Minute)
+
+	// 1. Initialize Store (PostgreSQL when OPSPI_PG_DSN is set, else MemoryStore).
+	var st store.Store
+	if pgDSN != "" {
+		pg, err := store.NewPGStore(ctx, pgDSN)
+		if err != nil {
+			log.Fatalf("init postgres store: %v", err)
+		}
+		st = pg
+		log.Printf("[opspi] store backend: PostgreSQL")
+	} else {
+		st = store.NewMemoryStore()
+		log.Printf("[opspi] store backend: MemoryStore (set OPSPI_PG_DSN to switch to PostgreSQL)")
+	}
+	defer st.Close()
+
+	// 2. Initialize EventBus (Redis Stream + Pub/Sub when OPSPI_REDIS_ADDR is set, else MemoryBus).
+	var bus eventbus.EventBus
+	if redisAddr != "" {
+		rb, err := eventbus.NewRedisBus(ctx, redisAddr, redisPass, 0)
+		if err != nil {
+			log.Fatalf("init redis eventbus: %v", err)
+		}
+		bus = rb
+		log.Printf("[opspi] eventbus backend: Redis (%s)", redisAddr)
+	} else {
+		bus = eventbus.NewMemoryBus()
+		log.Printf("[opspi] eventbus backend: MemoryBus (set OPSPI_REDIS_ADDR to switch to Redis)")
+	}
+	defer bus.Close()
+
+	// 3. Wire Gateway (with human-in-the-loop approval & artifact offloading), Sidecar Manager, Scheduler, and HTTP Server.
+	maxInline := envInt("OPSPI_MAX_INLINE_BYTES", 2048)
+	gw := gateway.New(labURL, 4,
+		gateway.WithApprovalBackend(st, bus, approvalTimeout),
+		gateway.WithMaxInlineBytes(maxInline),
+	)
+	mgr := sidecar.NewManager("node", sidecarScript, gw).WithMode(envOr("OPSPI_SIDECAR_MODE", "mock"))
+	sched := scheduler.New(st, bus, mgr, 8)
+
+	apiSrv := api.NewServer(st, bus, sched, api.Config{
+		APIKeys:   middleware.ParseAPIKeys(os.Getenv("OPSPI_API_KEYS")),
+		RateRPS:   envFloat("OPSPI_RATE_RPS", 20),
+		RateBurst: envInt("OPSPI_RATE_BURST", 40),
+	})
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           apiSrv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		log.Printf("[opspi] control plane listening on %s (sidecar=%s, lab=%s)", addr, sidecarScript, labURL)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+
+	log.Println("[opspi] shutting down...")
+	sched.Shutdown()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutCtx)
+	log.Println("[opspi] graceful shutdown complete")
+}
+
+func envOr(k, fallback string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envDuration(k string, fallback time.Duration) time.Duration {
+	if v := os.Getenv(k); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return fallback
+}
+
+func envFloat(k string, fallback float64) float64 {
+	if v := os.Getenv(k); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
+	return fallback
+}
+
+func envInt(k string, fallback int) int {
+	if v := os.Getenv(k); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}

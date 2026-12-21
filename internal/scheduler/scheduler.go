@@ -1,0 +1,493 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/opspi/opspi/internal/eventbus"
+	"github.com/opspi/opspi/internal/sidecar"
+	"github.com/opspi/opspi/internal/store"
+)
+
+var ErrCapacityExceeded = errors.New("scheduler max concurrent incidents reached")
+
+const (
+	defaultMaxBranches   = 3
+	defaultBranchTimeout = 25 * time.Second
+)
+
+type SubmitRequest struct {
+	TenantID         string
+	AlertFingerprint string
+	AlertName        string
+	Service          string
+	Severity         string
+	Summary          string
+}
+
+// Scheduler runs Pi Sidecar investigations asynchronously decoupled from HTTP connections,
+// orchestrates Speculative Fork-Join parallel hypothesis branches with pruning,
+// persists semantic Session Tree nodes to Store, and publishes fine-grained events to EventBus.
+type Scheduler struct {
+	store         store.Store
+	bus           eventbus.EventBus
+	sidecar       *sidecar.Manager
+	sem           chan struct{}
+	branchTimeout time.Duration
+
+	mu     sync.Mutex
+	active map[string]context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func New(st store.Store, bus eventbus.EventBus, mgr *sidecar.Manager, maxConcurrent int) *Scheduler {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 8
+	}
+	return &Scheduler{
+		store:         st,
+		bus:           bus,
+		sidecar:       mgr,
+		sem:           make(chan struct{}, maxConcurrent),
+		branchTimeout: defaultBranchTimeout,
+		active:        make(map[string]context.CancelFunc),
+	}
+}
+
+func (s *Scheduler) Submit(ctx context.Context, req SubmitRequest) (store.Incident, bool, error) {
+	if req.AlertName == "" {
+		req.AlertName = "UnnamedAlert"
+	}
+	if req.Service == "" {
+		req.Service = "gateway"
+	}
+	if req.AlertFingerprint == "" {
+		req.AlertFingerprint = fmt.Sprintf("%s:%s", req.Service, req.AlertName)
+	}
+
+	inc, reused, err := s.store.CreateOrReuseActiveIncident(ctx, store.Incident{
+		TenantID:         req.TenantID,
+		AlertFingerprint: req.AlertFingerprint,
+		AlertName:        req.AlertName,
+		Service:          req.Service,
+		Severity:         req.Severity,
+		Summary:          req.Summary,
+		Status:           store.StatusPending,
+		Phase:            "triage",
+	})
+	if err != nil {
+		return store.Incident{}, false, err
+	}
+	if reused {
+		return inc, true, nil
+	}
+
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusFailed, "", nil, nil, ErrCapacityExceeded.Error())
+		return store.Incident{}, false, ErrCapacityExceeded
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.active[inc.ID] = cancel
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() { <-s.sem }()
+		defer func() {
+			s.mu.Lock()
+			delete(s.active, inc.ID)
+			s.mu.Unlock()
+			cancel()
+		}()
+		s.runIncident(runCtx, inc)
+	}()
+
+	return inc, false, nil
+}
+
+func (s *Scheduler) runIncident(ctx context.Context, inc store.Incident) {
+	_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusRunning, "triage", nil, nil, "")
+
+	var seqCounter atomic.Int64
+
+	// 1. Persist root alert node in Session Tree (parent_id = nil).
+	rootContent, _ := json.Marshal(map[string]string{
+		"alert_name": inc.AlertName,
+		"service":    inc.Service,
+		"severity":   inc.Severity,
+		"summary":    inc.Summary,
+	})
+	var mainLeafID *string
+	if rootNode, err := s.store.AppendSessionNode(context.Background(), store.SessionNode{
+		IncidentID:     inc.ID,
+		BranchName:     "main",
+		BranchStatus:   "active",
+		Role:           "user",
+		ContentJSON:    rootContent,
+		PinnedEvidence: true,
+		SeqNo:          0,
+	}); err == nil {
+		id := rootNode.ID
+		mainLeafID = &id
+		_ = s.store.UpdateIncidentState(context.Background(), inc.ID, "", "triage", mainLeafID, nil, "")
+	}
+
+	// Helper to handle streamed events and maintain per-branch parent_id chain.
+	makeEventHandler := func(branchName string, parentPtr **string) func(sidecar.EventPayload) {
+		return func(ev sidecar.EventPayload) {
+			evBranch := ev.Branch
+			if evBranch == "" {
+				evBranch = branchName
+			}
+			// Hot tier: publish every streaming event (including text_delta) to EventBus.
+			_, _ = s.bus.Publish(context.Background(), inc.ID, eventbus.StreamEvent{
+				Type:    ev.Type,
+				Branch:  evBranch,
+				Phase:   ev.Phase,
+				Delta:   ev.Delta,
+				Payload: ev.Payload,
+			})
+
+			// Cold tier: persist semantic Session Tree nodes to Store (skip fine-grained text_delta).
+			if ev.Type == "text_delta" {
+				return
+			}
+			nodeContent := ev.Payload
+			if len(nodeContent) == 0 {
+				nodeContent, _ = json.Marshal(map[string]string{
+					"phase": ev.Phase,
+					"delta": ev.Delta,
+				})
+			}
+			node, appendErr := s.store.AppendSessionNode(context.Background(), store.SessionNode{
+				IncidentID:     inc.ID,
+				ParentID:       *parentPtr,
+				BranchName:     evBranch,
+				BranchStatus:   "active",
+				Role:           mapEventTypeToRole(ev.Type),
+				ContentJSON:    nodeContent,
+				PinnedEvidence: ev.Type == "tool_result" || ev.Type == "final_report",
+				SeqNo:          seqCounter.Add(1),
+			})
+			if appendErr == nil {
+				id := node.ID
+				*parentPtr = &id
+				if evBranch == "main" {
+					_ = s.store.UpdateIncidentState(context.Background(), inc.ID, "", ev.Phase, *parentPtr, nil, "")
+				}
+			}
+		}
+	}
+
+	// =========================================================================
+	// STAGE 1: Triage on main branch -> produces 1..3 structured hypotheses
+	// =========================================================================
+	triageRaw, err := s.sidecar.Run(ctx, sidecar.RunParams{
+		IncidentID: inc.ID,
+		AlertName:  inc.AlertName,
+		Service:    inc.Service,
+		Severity:   inc.Severity,
+		Summary:    inc.Summary,
+		Branch:     "main",
+		Phase:      "triage",
+		Stage:      "triage",
+		Budget:     sidecar.RunBudget{MaxSteps: 4, TimeoutMS: 20000},
+	}, makeEventHandler("main", &mainLeafID))
+	if s.handleStageFailure(ctx, inc.ID, mainLeafID, err) {
+		return
+	}
+
+	hypotheses := parseHypotheses(triageRaw, inc.Service)
+	triageForkParent := mainLeafID
+
+	// =========================================================================
+	// STAGE 2: Speculative Fork-Join (parallel Sidecar branches sharing parent_id)
+	// =========================================================================
+	_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusRunning, "investigate", mainLeafID, nil, "")
+	forkPayload, _ := json.Marshal(map[string]any{
+		"parent_node_id": triageForkParent,
+		"hypotheses":     hypotheses,
+	})
+	_, _ = s.bus.Publish(context.Background(), inc.ID, eventbus.StreamEvent{
+		Type:    "fork_started",
+		Branch:  "main",
+		Phase:   "investigate",
+		Delta:   fmt.Sprintf("并行分叉 %d 个假设分支同时排查", len(hypotheses)),
+		Payload: forkPayload,
+	})
+
+	findings := make([]sidecar.BranchFinding, len(hypotheses))
+	var forkWg sync.WaitGroup
+	for i, hyp := range hypotheses {
+		forkWg.Add(1)
+		go func(idx int, h sidecar.Hypothesis) {
+			defer forkWg.Done()
+			branchCtx, branchCancel := context.WithTimeout(ctx, s.branchTimeout)
+			defer branchCancel()
+
+			// Each branch forks from the same triage leaf node.
+			var branchLeaf *string
+			if triageForkParent != nil {
+				cp := *triageForkParent
+				branchLeaf = &cp
+			}
+
+			raw, bErr := s.sidecar.Run(branchCtx, sidecar.RunParams{
+				IncidentID: inc.ID,
+				AlertName:  inc.AlertName,
+				Service:    inc.Service,
+				Severity:   inc.Severity,
+				Summary:    inc.Summary,
+				Branch:     h.BranchName,
+				Phase:      "investigate",
+				Stage:      "investigate_branch",
+				Hypothesis: &h,
+				Budget:     sidecar.RunBudget{MaxSteps: 5, TimeoutMS: int(s.branchTimeout.Milliseconds())},
+			}, makeEventHandler(h.BranchName, &branchLeaf))
+
+			if bErr != nil {
+				findings[idx] = sidecar.BranchFinding{
+					BranchName:    h.BranchName,
+					Hypothesis:    h.Hypothesis,
+					TargetService: h.TargetService,
+					Confirmed:     false,
+					Error:         bErr.Error(),
+				}
+				return
+			}
+			var f sidecar.BranchFinding
+			if err := json.Unmarshal(raw, &f); err != nil {
+				f = sidecar.BranchFinding{
+					BranchName:    h.BranchName,
+					Hypothesis:    h.Hypothesis,
+					TargetService: h.TargetService,
+					Summary:       string(raw),
+				}
+			}
+			if f.BranchName == "" {
+				f.BranchName = h.BranchName
+			}
+			if f.Hypothesis == "" {
+				f.Hypothesis = h.Hypothesis
+			}
+			if f.TargetService == "" {
+				f.TargetService = h.TargetService
+			}
+			findings[idx] = f
+		}(i, hyp)
+	}
+	forkWg.Wait()
+
+	if ctx.Err() != nil {
+		s.finalizeCancel(inc.ID, ctx.Err().Error())
+		return
+	}
+
+	// Mark confirmed branches as "merged" and disproved/errored branches as "pruned".
+	mergedBranches, prunedBranches := s.pruneBranches(inc.ID, findings)
+	joinPayload, _ := json.Marshal(map[string]any{
+		"merged_branches": mergedBranches,
+		"pruned_branches": prunedBranches,
+		"findings":        findings,
+	})
+	_, _ = s.bus.Publish(context.Background(), inc.ID, eventbus.StreamEvent{
+		Type:    "fork_joined",
+		Branch:  "main",
+		Phase:   "verify",
+		Delta:   fmt.Sprintf("并行分支收敛完成：合并 %v，剪枝 %v", mergedBranches, prunedBranches),
+		Payload: joinPayload,
+	})
+
+	// =========================================================================
+	// STAGE 3: Merge & Remediate on main branch (human approval gate + final report)
+	// =========================================================================
+	_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusRunning, "verify", mainLeafID, nil, "")
+	result, err := s.sidecar.Run(ctx, sidecar.RunParams{
+		IncidentID:     inc.ID,
+		AlertName:      inc.AlertName,
+		Service:        inc.Service,
+		Severity:       inc.Severity,
+		Summary:        inc.Summary,
+		Branch:         "main",
+		Phase:          "verify",
+		Stage:          "merge",
+		BranchFindings: findings,
+		Budget:         sidecar.RunBudget{MaxSteps: 5, TimeoutMS: 60000},
+	}, makeEventHandler("main", &mainLeafID))
+	if s.handleStageFailure(ctx, inc.ID, mainLeafID, err) {
+		return
+	}
+
+	_ = s.store.UpdateIncidentState(context.Background(), inc.ID, store.StatusCompleted, "", mainLeafID, result, "")
+	donePayload, _ := json.Marshal(map[string]any{"incident_id": inc.ID, "result": json.RawMessage(result)})
+	_, _ = s.bus.Publish(context.Background(), inc.ID, eventbus.StreamEvent{
+		Type:     "done",
+		Branch:   "main",
+		Payload:  donePayload,
+		Terminal: true,
+	})
+}
+
+func (s *Scheduler) handleStageFailure(ctx context.Context, incidentID string, leafID *string, err error) bool {
+	if ctx.Err() != nil {
+		s.finalizeCancel(incidentID, ctx.Err().Error())
+		return true
+	}
+	if err != nil {
+		_ = s.store.UpdateIncidentState(context.Background(), incidentID, store.StatusFailed, "", leafID, nil, err.Error())
+		errPayload, _ := json.Marshal(map[string]string{"incident_id": incidentID, "error": err.Error()})
+		_, _ = s.bus.Publish(context.Background(), incidentID, eventbus.StreamEvent{
+			Type:     "error",
+			Branch:   "main",
+			Payload:  errPayload,
+			Terminal: true,
+		})
+		return true
+	}
+	return false
+}
+
+func (s *Scheduler) pruneBranches(incidentID string, findings []sidecar.BranchFinding) (merged []string, pruned []string) {
+	anyConfirmed := false
+	bestIdx := 0
+	for i, f := range findings {
+		if f.Confirmed {
+			anyConfirmed = true
+		}
+		if f.Confidence > findings[bestIdx].Confidence {
+			bestIdx = i
+		}
+	}
+
+	for i, f := range findings {
+		keep := f.Confirmed || (!anyConfirmed && i == bestIdx)
+		if keep {
+			merged = append(merged, f.BranchName)
+			_ = s.store.UpdateBranchStatus(context.Background(), incidentID, f.BranchName, "merged")
+		} else {
+			pruned = append(pruned, f.BranchName)
+			_ = s.store.UpdateBranchStatus(context.Background(), incidentID, f.BranchName, "pruned")
+		}
+	}
+	return merged, pruned
+}
+
+func parseHypotheses(raw json.RawMessage, defaultService string) []sidecar.Hypothesis {
+	var tr sidecar.TriageResult
+	if err := json.Unmarshal(raw, &tr); err == nil && len(tr.Hypotheses) > 0 {
+		out := tr.Hypotheses
+		if len(out) > defaultMaxBranches {
+			out = out[:defaultMaxBranches]
+		}
+		for i := range out {
+			if out[i].BranchName == "" {
+				out[i].BranchName = fmt.Sprintf("hyp-%d", i+1)
+			}
+			if out[i].TargetService == "" {
+				out[i].TargetService = defaultService
+			}
+		}
+		return out
+	}
+
+	return []sidecar.Hypothesis{
+		{
+			BranchName:    "hyp-order-db",
+			Hypothesis:    "Order service slow SQL, nil panic, or DB connection pool exhaustion",
+			TargetService: "order",
+		},
+		{
+			BranchName:    "hyp-inventory-redis",
+			Hypothesis:    "Downstream inventory service Redis timeout or connectivity issue",
+			TargetService: "inventory",
+		},
+	}
+}
+
+func (s *Scheduler) finalizeCancel(incidentID, reason string) {
+	cancelledApprovals, _ := s.store.CancelPendingApprovals(context.Background(), incidentID, reason)
+	for _, a := range cancelledApprovals {
+		_ = s.bus.PublishDecision(context.Background(), eventbus.ApprovalDecision{
+			ApprovalID: a.ID,
+			IncidentID: incidentID,
+			Status:     store.ApprovalCancelled,
+			Reason:     reason,
+		})
+	}
+	_ = s.store.UpdateIncidentState(context.Background(), incidentID, store.StatusCancelled, "", nil, nil, reason)
+	payload, _ := json.Marshal(map[string]string{"incident_id": incidentID, "reason": reason})
+	_, _ = s.bus.Publish(context.Background(), incidentID, eventbus.StreamEvent{
+		Type:     "cancelled",
+		Branch:   "main",
+		Payload:  payload,
+		Terminal: true,
+	})
+}
+
+// Cancel explicitly cancels a running or approval-waiting incident and cascades to all active Pi Sidecar branches.
+func (s *Scheduler) Cancel(ctx context.Context, tenantID, incidentID, reason string) error {
+	inc, err := s.store.GetIncident(ctx, tenantID, incidentID)
+	if err != nil {
+		return err
+	}
+	if !store.IsActiveIncidentStatus(inc.Status) {
+		return nil
+	}
+	if reason == "" {
+		reason = "cancelled by user"
+	}
+
+	cancelledApprovals, _ := s.store.CancelPendingApprovals(ctx, incidentID, reason)
+	for _, a := range cancelledApprovals {
+		_ = s.bus.PublishDecision(ctx, eventbus.ApprovalDecision{
+			ApprovalID: a.ID,
+			IncidentID: incidentID,
+			Status:     store.ApprovalCancelled,
+			Reason:     reason,
+		})
+	}
+
+	s.mu.Lock()
+	cancel, ok := s.active[incidentID]
+	s.mu.Unlock()
+	if ok {
+		cancel()
+	} else {
+		s.finalizeCancel(incidentID, reason)
+	}
+	return nil
+}
+
+func (s *Scheduler) Shutdown() {
+	s.mu.Lock()
+	for _, cancel := range s.active {
+		cancel()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+}
+
+func mapEventTypeToRole(evType string) string {
+	switch evType {
+	case "tool_call":
+		return "tool_call"
+	case "tool_result":
+		return "tool_result"
+	case "phase_change":
+		return "phase_change"
+	case "final_report":
+		return "assistant"
+	default:
+		return "system_summary"
+	}
+}
