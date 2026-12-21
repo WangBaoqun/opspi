@@ -3,5 +3,6 @@ node_modules/
 sidecar-pi/node_modules/
 sidecar-pi/dist/
 .env
+.idea/
 *.log
 .DS_Store
