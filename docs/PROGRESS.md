@@ -1,18 +1,21 @@
 # OpsPi 开发进度与跨会话交接文档
 
 > **用途**：供新会话快速对齐项目当前真实状态、已落地入口与下一阶段待办（总体架构与设计背景见 [PLAN.md](./PLAN.md)）。  
-> **同步基线**：`main` @ `53b88a5`（2026-12-21）
+> **同步基线**：`main` @ `6120a72`（2026-12-21）
 
 ---
 
 ## 1. 一键验证命令（接手前先确认基线全绿）
 
 ```bash
-# Sidecar Harness 扩展单测（11/11）
+# Sidecar Harness 扩展与计量单测（15/15）
 (cd sidecar-pi && npm test)
 
-# Go 全量无缓存测试 + 静态检查 + 3 个二进制构建
+# Go 全量无缓存测试 + 静态检查 + 4 个二进制构建（含 opspi-eval）
 go test -count=1 ./... && go vet ./... && make build
+
+# 快速查看 20 类靶场场景与 20 题评测集
+./bin/opspi-chaos -list && ./bin/opspi-eval -list
 ```
 
 本地快速体验：
@@ -38,32 +41,21 @@ OPSPI_SIDECAR_MODE=pi-scripted make run-server
 | **P0-2：Pi Harness 底座 + 前置护栏** | 通过官方 `DefaultResourceLoader` (`extensionFactories`) 接入零构建 `.mjs` 扩展链；新增 `OPSPI_HARNESS_ENABLED`（及 `RunParams.harness_enabled`）基线开关；落地 **Phase-Gate**（4 阶段 FSM 运行时拦截 + `before_provider_request` 动态工具掩码 + `AbortSignal` 预检）与 **Doom-Loop Guard**（滑动窗口去重/失败熔断）并透传 SSE & Session Tree | `sidecar-pi/src/extensions/index.mjs`、`phase-gate.mjs`、`doom-loop-guard.mjs`、`harness.test.mjs`、`internal/sidecar/harness_test.go`、`internal/api/harness_test.go` | `79754d9` |
 | **P0-3：证据黑板 + 压缩保护 + 溯源校验** | 落地 **Evidence Blackboard & Compaction Guard**（`tool_result` 自动钉选 `artifact_id` / 异常日志 / 指标 / 提交、Sidecar 侧 >2KB 安全截断、`session_before_compact` / `session_compact_failed` / `context` 防丢失与空摘要兜底）与 **Evidence Verifier**（提交分支结论与终态报告前校验引用溯源、阻断编造引用并引导修正、`evidence_verification` 结构化落盘） | `sidecar-pi/src/extensions/evidence-blackboard.mjs`、`evidence-verifier.mjs`、`evidence.test.mjs` | `295f26a` |
 | **单页轻量运维控制台** | 租户隔离 `GET /api/v1/incidents`（Memory + PG）、`GET /api/v1/lab/status`、`POST /api/v1/lab/fault`（脱敏回显 + 离线降级）、`/` & `/index.html` 免鉴权放行；Go `//go:embed` 零构建零 CDN 深色 SRE 单页控制台（靶场演练、任务列表、Fork-Join Session Tree 图、`Last-Event-ID` SSE 流、HITL 审批、证据校验卡片、Artifact 审计抽屉） | `internal/web/embed.go`、`internal/web/index.html`、`internal/web/web_test.go`、`internal/api/console_test.go`、`cmd/server/main.go` | `0bb6323` → `53b88a5` |
+| **P1-1：全链路 Token/步数/耗时计量** | Sidecar 原生 `.mjs`（`AgentSession.getSessionStats()` + `message_end` 实时兜底）采集 `input`/`output`/`cache`/`total_tokens`、LLM 轮次、工具调用与 Harness 拦截统计；`Scheduler` 按 stage slot 幂等聚合落库（PG + Memory + `migrations/002_usage_metrics.sql`），兼容取消/失败场景；API 透传并在单页控制台渲染成本/耗时卡片与阶段条形图 | `sidecar-pi/src/metrics.mjs`、`internal/store/metrics.go`、`internal/scheduler/metrics.go`、`migrations/002_usage_metrics.sql`、`internal/web/index.html` | `be586ce` / `183107f` |
+| **P1-2：20 类无透题复杂故障靶场** | 从 5 类扩充至 7 大类 20 类场景（基础 5、多跳级联 3、大噪音日志触发 >2KB Artifact 卸载 3、假凶手发布干扰 3、多分支并发异常 2、慢探测超时 2、间歇性抖动 2）；`lab/scenarios` 单一事实源复用；`reset`/切换清零脏状态、防透题红线全量校验、`opspi-chaos -list` 与 `GET /api/v1/lab/scenarios` 对齐、`git_recent_commits` 支持服务过滤 | `lab/scenarios/scenarios.go`、`lab/services/cmd/labd/main.go`、`lab/chaos/main.go`、`internal/gateway/gateway.go`、`internal/api/server.go`、`internal/web/index.html` | `fe8116e` / `7203c40` |
+| **P1-3：单分支基线切换 & 自动化 A/B 评测闭环** | 新增 `OPSPI_FORK_JOIN_ENABLED`（默认 `true`）及请求级 `fork_join`/`harness_enabled` 覆盖，关闭后走 `runSingleBranch`（兼容计量与 OTel `incident.single` Span）；复用 `lab/scenarios` 构建 20 题无透题评测集；`eval/` 与 `cmd/eval/main.go`（`bin/opspi-eval`）支持 `baseline`/`opspi`/`ab` 与 `pi`/`pi-scripted`/`mock`，输出结构化 Markdown + JSON 对比报告（根因命中率、未溯源/幻觉率、Token、MTTR、护栏统计） | `internal/scheduler/scheduler.go`、`eval/dataset.go`、`eval/runner.go`、`eval/scorer.go`、`eval/report.go`、`cmd/eval/main.go`、`Makefile` | `a210bfb` / `6120a72` |
+| **P2-1：OpenTelemetry 分布式追踪** | 可配置 `TracerProvider`（默认 `none` noop 零开销，支持 `stdout` / `otlp` 与优雅关闭）；`HTTPMiddleware` 提取 W3C `traceparent` 并保留 `http.Flusher`；`DetachContext` 跨 202 传播 `incident.run` → `triage`/`investigate` → 并发 `investigate.branch`（权威 `merged`/`pruned`/`cancelled` 状态）→ `merge` → `gateway.tool_call` → `hitl.approval_wait` 完整 Span 树与 `opspi.total_tokens` | `internal/telemetry/`、`cmd/server/main.go`、`internal/api/server.go`、`internal/scheduler/scheduler.go`、`internal/gateway/gateway.go` | `864f3e3` / `26a10a2` |
+| **P2-2：控制面重启悬空状态幂等恢复** | Memory + PG 双实现新增跨租户 `ListActiveIncidents` 与 `ListPendingApprovals`；启动 `ListenAndServe` 前自动执行幂等 `Recover`：已审批写操作禁重放并标 `failed` 待核验、`waiting_approval`/未决/remediate/高危写 `tool_call` 原子过期并收口 `cancelled`、孤儿审批安全过期、只读阶段默认 `terminate` 解锁指纹（可选 `OPSPI_RECOVERY_POLICY=requeue` 单根连续 `seq_no` 续跑）；全量写入 `system_summary` 审计节点并发布控制面事件 | `internal/scheduler/recovery.go`、`internal/store/`、`cmd/server/main.go`、`internal/api/recovery_test.go` | `7c278c4` / `0110c4d` |
 
 ---
 
 ## 3. 尚未补充的内容（后续路线图）
 
-### P1（最高优先级）：Token/耗时计量 + 场景扩充 + `eval/` 量化评测闭环
+### 后续收尾与数据回填
 
-1. **Token / 步数 / 耗时全链路采集落库与展示**
-   - `store.Incident.TotalTokens`（以及 `migrations/001_init.sql` 的 `total_tokens` 列）已预留，但尚未采集写入。
-   - 需在 `sidecar-pi/src/pi-runner.mjs` 采集 Pi `AgentSession` 的 `input_tokens`、`output_tokens`、`cache_tokens`、LLM 调用轮次、工具调用次数与各阶段耗时，通过结果/事件回传给 Go `scheduler` 累加落库，并在单页控制台与评测报告中展示。
-2. **故障靶场扩充（5 类 → 15~20 类真实复杂场景）**
-   - 当前仅支持 5 类单点故障（`slow_sql`、`code_500`、`conn_pool`、`redis_timeout`、`bad_config`）。
-   - 需扩充：**多跳级联故障、大噪音日志掩埋关键报错（触发 Artifact 卸载）、误导性近期发布（假凶手干扰）、多分支同时异常、慢工具/只读工具超时、间歇性错误/抖动**等场景，以充分拉开基线与 Harness/Fork-Join 的区分度。
-3. **自动化 A/B 评测框架（`eval/`）**
-   - 新增 `eval/runner.go` 与 15~20 题评测集，支持一键用同一真实 LLM 对比：
-     - **基线组（Vanilla Pi）**：`OPSPI_HARNESS_ENABLED=false` + 单分支串行排查（需在调度器/参数中支持关闭 Fork-Join 以便对照）；
-     - **实验组（OpsPi 完整版）**：Fork-Join 并行排查 + 4 个 Pi Harness 扩展 + Artifact 卸载。
-   - 输出结构化对比指标表（Markdown / JSON）：**根因命中率、未溯源/幻觉率、平均 Token 消耗、平均排障耗时（MTTR）、拦截/纠偏统计**。
-
-### P2：OpenTelemetry 可观测性与生产容错收尾
-
-1. **OpenTelemetry Tracing**
-   - 在 Go 控制面接入 OTel SDK，串联 HTTP 入口 → Scheduler（`triage` / 并行 `investigate_branch` / `merge`）→ Gateway 工具调用与 HITL 审批挂起 Span，支持 OTLP / Jaeger 导出，呈现 Fork-Join 并发瀑布图。
-2. **进程重启中断恢复（悬空状态兜底）**
-   - 服务重启时扫描 PG 中残留的 `running` / `waiting_approval` 任务及悬空审批/工具调用，按「只读可重试 / 写操作先查状态或标记安全终止」完成幂等恢复。
-3. **Demo 与简历成果回填**
+1. **真实 LLM `eval/` A/B 评测数据回填**
+   - 代码与 20 题评测闭环已全部就绪（见 P1-3）；待配置真实 LLM API Key 后执行 `OPSPI_SIDECAR_MODE=pi ./bin/opspi-eval -mode ab` 并将真实对比数据回填到 `README.md` 与 `docs/PLAN.md`。
+2. **Demo 与简历成果回填**（制作视频较贵，暂且不做）
    - 基于单页控制台 + 真实 LLM + OTel 瀑布图录制 2 分钟端到端 Demo 视频，并将真实 `eval/` A/B 对比数据回填到 `README.md` 与 `docs/PLAN.md`。
 
 ### 可选加分项（按需，非阻塞）
