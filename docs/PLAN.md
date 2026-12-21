@@ -1,6 +1,7 @@
 # OpsPi — 基于 Go 控制面与 Pi Agent 引擎的微服务 AIOps 故障排查平台
 
 > 面向后端 + Agent 方向的工程化实践项目：**Go 分布式控制面 + 无状态 Pi (TS) Sidecar + 垂直领域 Harness 改造**。
+> 当前实时进度与跨会话交接清单见 [docs/PROGRESS.md](./PROGRESS.md)。
 
 ## 1. 项目定位与面试核心叙事
 
@@ -62,17 +63,16 @@
 
 ---
 
-## 5. Pi Harness 垂直改造清单（第 3 周落地）
+## 5. Pi Harness 垂直改造清单
 
-| 改造项 | 落地方式 | 解决的 AIOps 痛点 |
-| :--- | :--- | :--- |
-| 阶段门控状态机 + 动态工具掩码 | Extension (`phase-gate.ts`) | 强制 `Triage -> Investigate -> Verify -> Remediate`，防模型未定界乱调写工具 |
-| 大日志卸载 + 证据黑板 | Extension (`artifact-offload.ts`) | >2KB 原始日志/指标落盘只留摘要；关键 TraceID/时间戳钉选，Compaction 永不丢弃 |
-| 死循环检测与熔断 | Extension (`doom-loop-guard.ts`) | 滑动窗口拦截重复无效 Tool Call，注入纠偏提示 |
-| 终态证据溯源校验 | Extension (`evidence-verifier.ts`) | 校验报告中的指标值/日志时间/Commit Hash 必须源于本轮 Tool Output，压低幻觉 |
-| `AbortSignal` 穿透到 `beforeToolCall` | `pnpm patch`（借鉴 Lexora） | 人工审批挂起期间支持用户秒级取消，杜绝 Promise 泄漏 |
-| 中断悬空 Tool Call 幂等恢复 | `pnpm patch`（借鉴 Lexora） | 进程重启后识别悬空调用，按“只读可重试 / 写操作先查状态”安全续跑 |
-| Compaction 空摘要拦截与预算自适应 | `pnpm patch`（借鉴 Lexora） | 防止长链路排障触发上下文超窗导致压缩崩溃 |
+| 改造项 | 落地方式 | 状态 | 解决的 AIOps 痛点 |
+| :--- | :--- | :--- | :--- |
+| 阶段门控状态机 + 动态工具掩码 | Extension (`phase-gate.mjs`) | 已落地 | 强制 `Triage -> Investigate -> Verify -> Remediate`，运行时拦截越权写工具与已取消信号 |
+| 证据黑板 + 压缩防丢失护栏 | Extension (`evidence-blackboard.mjs`) + Gateway Artifact 卸载 | 已落地 | >2KB 原始日志/指标落盘与截断保护；关键 `artifact_id`/日志/指标/提交钉选，Compaction 永不丢弃且兜底空摘要 |
+| 死循环检测与熔断 | Extension (`doom-loop-guard.mjs`) | 已落地 | 滑动窗口拦截重复无效 Tool Call，软阈值注入纠偏提示、硬阈值安全熔断 |
+| 终态证据溯源校验 | Extension (`evidence-verifier.mjs`) | 已落地 | 校验报告中的指标值/日志/Commit Hash/`artifact_id` 必须源于本轮观测账本，拦截编造引用并引导修正 |
+| `AbortSignal` 穿透与取消 | Pi SDK 原生 `signal` + `phase-gate` 预检 | 已落地 | 人工审批挂起与工具执行期间支持 Go 控制面秒级级联取消 |
+| 中断悬空 Tool Call 幂等恢复 | 控制面重启扫描恢复 | 待落地 (P2) | 进程重启后识别残留 `running`/`waiting_approval` 任务并按“只读可重试 / 写操作先查状态”安全续跑 |
 
 ---
 
@@ -89,15 +89,17 @@
   - [x] 提交与订阅解耦（`202` 异步调度 + SSE `Last-Event-ID` 断线续传 + 冷热分层 `session_nodes`）
   - [x] 实现人工审批挂起/唤醒状态机（Approve 联动靶场回滚自愈 / Reject 返理由给 Agent）与显式级联取消
   - [x] 实现多租户鉴权隔离（防越权）与租户级令牌桶限流（429）
-- **第 3 周（官方 Pi SDK 接入 + Go Fork-Join 调度 + Artifact 卸载，已完成）**：
-  - [x] 无侵入接入官方 `@earendil-works/pi-coding-agent@1.10.0` + `@earendil-works/pi-ai@1.10.0`，支持 `OPSPI_SIDECAR_MODE=pi|pi-scripted|mock` 三模式切换
+- **第 3 周（官方 Pi SDK + Fork-Join + Artifact 卸载 + 4 大 Pi Harness 扩展 + 单页运维控制台，已完成）**：
+  - [x] 无侵入接入官方 `@earendil-works/pi-coding-agent@1.10.0` + `@earendil-works/pi-ai@1.10.0`，支持 `OPSPI_SIDECAR_MODE=pi|pi-scripted|mock` 三模式与 `OPSPI_HARNESS_ENABLED` 基线开关
   - [x] Go 调度层实现 Speculative Fork-Join 并行假设排查（共享 `triage` 叶子 `parent_id` 分叉、独立超时预算、级联取消、证伪分支剪枝 `branch_status=pruned`）
   - [x] Go 控制面托管 `tool_artifacts`（Memory + PG）与 >2KB 自动卸载 + `read_artifact` 跨分支分片回读 + 审计 API
-  - [ ] *(延后至第 4 周与评测基线对比)* Pi 侧 4 个垂直 Extension 与 3 个 `pnpm patch` 内核补丁
-- **第 4 周（可观测性 + 20 题评测集）**：
-  - [ ] 扩展故障靶场至 15~20 个真实后端故障场景
-  - [ ] 编写 `eval/runner.go` 对比「原生 Pi 基线」与「OpsPi 改造版」的命中率 / Token / MTTR
-  - [ ] 接入 OpenTelemetry Tracing，录制 2 分钟端到端 Demo 视频
+  - [x] 落地 4 个垂直 Pi Extension（`phase-gate` / `doom-loop-guard` / `evidence-blackboard` / `evidence-verifier`）并去除靶场 `active_fault` 透题漏洞、补齐多服务部署变更线索
+  - [x] 内嵌零构建零 CDN 单页轻量 SRE 运维控制台（`//go:embed`，支持实时 SSE、Session Tree 分叉剪枝图、HITL 审批自愈、Artifact 审计抽屉与靶场快捷注入）
+- **第 4 周（Token 计量 + 20 题评测集 + 可观测性，进行中 — 详见 [PROGRESS.md](./PROGRESS.md)）**：
+  - [ ] 采集并落库全链路 Token / 步数 / 各阶段耗时指标（并在控制台展示）
+  - [ ] 扩展故障靶场至 15~20 个真实后端故障场景（含级联故障、大噪音日志、假凶手发布等）
+  - [ ] 编写 `eval/runner.go` 对比「原生单分支 Pi 基线」与「OpsPi 完整版」的命中率 / 幻觉率 / Token / MTTR
+  - [ ] 接入 OpenTelemetry Tracing 与进程重启中断恢复，录制 2 分钟端到端 Demo 视频
 
 ---
 
