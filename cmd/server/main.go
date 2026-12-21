@@ -75,6 +75,20 @@ func main() {
 		WithHarnessEnabled(harnessEnabled)
 	log.Printf("[opspi] harness extensions enabled: %v", harnessEnabled)
 	sched := scheduler.New(st, bus, mgr, 8)
+	recoveryPolicy := scheduler.ParseRecoveryPolicy(os.Getenv("OPSPI_RECOVERY_POLICY"))
+	recoverCtx, recoverCancel := context.WithTimeout(ctx, 30*time.Second)
+	report, err := sched.Recover(recoverCtx, scheduler.RecoveryOptions{
+		ReadOnlyPolicy: recoveryPolicy,
+	})
+	recoverCancel()
+	if err != nil {
+		log.Fatalf("startup recovery scan failed: %v", err)
+	}
+	if report.ScannedIncidents > 0 || report.ScannedApprovals > 0 {
+		log.Printf("[opspi] startup recovery complete (policy=%s): incidents=%d requeued=%d terminated=%d expired_approvals=%d orphan_approvals=%d",
+			report.Policy, report.ScannedIncidents, len(report.RequeuedIncidents), len(report.TerminatedIncidents),
+			len(report.ExpiredApprovals), len(report.ExpiredOrphanApprovals))
+	}
 
 	apiSrv := api.NewServer(st, bus, sched, api.Config{
 		APIKeys:    middleware.ParseAPIKeys(os.Getenv("OPSPI_API_KEYS")),

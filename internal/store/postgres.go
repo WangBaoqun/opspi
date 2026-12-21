@@ -140,6 +140,30 @@ func (p *PGStore) ListIncidents(ctx context.Context, tenantID string, limit int)
 	return out, rows.Err()
 }
 
+func (p *PGStore) ListActiveIncidents(ctx context.Context) ([]Incident, error) {
+	const q = `
+		SELECT id, tenant_id, alert_fingerprint, alert_name, service, severity, summary, status, phase,
+		       active_node_id, total_tokens, result_json, error_message, created_at, updated_at
+		FROM incidents
+		WHERE status IN ('pending', 'running', 'waiting_approval')
+		ORDER BY created_at ASC, id ASC`
+	rows, err := p.pool.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]Incident, 0)
+	for rows.Next() {
+		inc, err := scanIncident(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, inc)
+	}
+	return out, rows.Err()
+}
+
 func (p *PGStore) UpdateIncidentState(ctx context.Context, id, status, phase string, activeNodeID *string, resultJSON json.RawMessage, errMsg string) error {
 	var resParam any
 	if len(resultJSON) > 0 {
@@ -280,6 +304,29 @@ func (p *PGStore) ListApprovalsByIncident(ctx context.Context, tenantID, inciden
 			return nil, err
 		}
 		a.ArgsJSON = raw
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (p *PGStore) ListPendingApprovals(ctx context.Context) ([]ToolApproval, error) {
+	const q = `
+		SELECT id, incident_id, tenant_id, tool_call_id, tool_name, args_json, risk_level, status, reviewer, decision_reason, created_at, decided_at
+		FROM tool_approvals
+		WHERE status = 'pending'
+		ORDER BY created_at ASC, id ASC`
+	rows, err := p.pool.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ToolApproval, 0)
+	for rows.Next() {
+		a, err := scanApproval(rows)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
