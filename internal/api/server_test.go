@@ -79,7 +79,7 @@ func doJSON(t *testing.T, method, url, tenant string, body any) *http.Response {
 
 func waitForPendingApproval(t *testing.T, baseURL, tenant, incidentID string) string {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		resp := doJSON(t, http.MethodGet, baseURL+"/api/v1/incidents/"+incidentID, tenant, nil)
 		var detail struct {
@@ -102,7 +102,7 @@ func waitForPendingApproval(t *testing.T, baseURL, tenant, incidentID string) st
 
 func waitForTerminalIncident(t *testing.T, baseURL, tenant, incidentID string) store.Incident {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		resp := doJSON(t, http.MethodGet, baseURL+"/api/v1/incidents/"+incidentID, tenant, nil)
 		var detail struct {

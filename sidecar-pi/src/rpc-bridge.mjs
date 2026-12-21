@@ -308,7 +308,7 @@ rl.on("line", async (line) => {
       if (mode === "pi" || mode === "pi-scripted") {
         const { runWithPiSDK } = await import("./pi-runner.mjs");
         result = await runWithPiSDK({ mode, params, signal: ctrl.signal, emitEvent, execGatewayTool });
-        if (params.stage === "merge" || !params.stage) {
+        if (params.stage === "merge" || !params.stage || params.stage === "single") {
           emitEvent(params.branch || "main", "final_report", { payload: result });
         }
       } else {

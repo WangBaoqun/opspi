@@ -31,17 +31,26 @@ type SubmitRequest struct {
 	Service          string
 	Severity         string
 	Summary          string
+	ForkJoin         *bool
+	HarnessEnabled   *bool
+}
+
+type runOptions struct {
+	ForkJoin       *bool
+	HarnessEnabled *bool
 }
 
 // Scheduler runs Pi Sidecar investigations asynchronously decoupled from HTTP connections,
-// orchestrates Speculative Fork-Join parallel hypothesis branches with pruning,
+// orchestrates Speculative Fork-Join parallel hypothesis branches with pruning (or single-branch
+// serial mode when Fork-Join is disabled for baseline A/B evaluation),
 // persists semantic Session Tree nodes to Store, and publishes fine-grained events to EventBus.
 type Scheduler struct {
-	store         store.Store
-	bus           eventbus.EventBus
-	sidecar       *sidecar.Manager
-	sem           chan struct{}
-	branchTimeout time.Duration
+	store           store.Store
+	bus             eventbus.EventBus
+	sidecar         *sidecar.Manager
+	sem             chan struct{}
+	branchTimeout   time.Duration
+	forkJoinEnabled bool
 
 	mu     sync.Mutex
 	active map[string]context.CancelFunc
@@ -53,13 +62,22 @@ func New(st store.Store, bus eventbus.EventBus, mgr *sidecar.Manager, maxConcurr
 		maxConcurrent = 8
 	}
 	return &Scheduler{
-		store:         st,
-		bus:           bus,
-		sidecar:       mgr,
-		sem:           make(chan struct{}, maxConcurrent),
-		branchTimeout: defaultBranchTimeout,
-		active:        make(map[string]context.CancelFunc),
+		store:           st,
+		bus:             bus,
+		sidecar:         mgr,
+		sem:             make(chan struct{}, maxConcurrent),
+		branchTimeout:   defaultBranchTimeout,
+		forkJoinEnabled: true,
+		active:          make(map[string]context.CancelFunc),
 	}
+}
+
+// WithForkJoinEnabled sets the default Fork-Join execution mode for submitted incidents.
+// When false, incidents run in single-branch serial mode (used with harness_enabled=false
+// as the clean Vanilla Pi baseline).
+func (s *Scheduler) WithForkJoinEnabled(enabled bool) *Scheduler {
+	s.forkJoinEnabled = enabled
+	return s
 }
 
 func (s *Scheduler) Submit(ctx context.Context, req SubmitRequest) (store.Incident, bool, error) {
@@ -90,7 +108,10 @@ func (s *Scheduler) Submit(ctx context.Context, req SubmitRequest) (store.Incide
 		return inc, true, nil
 	}
 
-	if !s.launchIncident(ctx, inc, nil, 0) {
+	if !s.launchIncidentWithOptions(ctx, inc, nil, 0, runOptions{
+		ForkJoin:       req.ForkJoin,
+		HarnessEnabled: req.HarnessEnabled,
+	}) {
 		_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusFailed, "", nil, nil, ErrCapacityExceeded.Error())
 		return store.Incident{}, false, ErrCapacityExceeded
 	}
@@ -98,6 +119,10 @@ func (s *Scheduler) Submit(ctx context.Context, req SubmitRequest) (store.Incide
 }
 
 func (s *Scheduler) launchIncident(ctx context.Context, inc store.Incident, initialLeafID *string, startSeq int64) bool {
+	return s.launchIncidentWithOptions(ctx, inc, initialLeafID, startSeq, runOptions{})
+}
+
+func (s *Scheduler) launchIncidentWithOptions(ctx context.Context, inc store.Incident, initialLeafID *string, startSeq int64, opts runOptions) bool {
 	select {
 	case s.sem <- struct{}{}:
 	default:
@@ -119,12 +144,24 @@ func (s *Scheduler) launchIncident(ctx context.Context, inc store.Incident, init
 			s.mu.Unlock()
 			cancel()
 		}()
-		s.runIncidentFrom(runCtx, inc, initialLeafID, startSeq)
+		s.runIncidentFrom(runCtx, inc, initialLeafID, startSeq, opts)
 	}()
 	return true
 }
 
-func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, initialLeafID *string, startSeq int64) {
+func (s *Scheduler) resolveForkJoin(opts runOptions) bool {
+	if opts.ForkJoin != nil {
+		return *opts.ForkJoin
+	}
+	return s.forkJoinEnabled
+}
+
+func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, initialLeafID *string, startSeq int64, opts runOptions) {
+	forkJoin := s.resolveForkJoin(opts)
+	executionMode := "fork_join"
+	if !forkJoin {
+		executionMode = "single_branch"
+	}
 	ctx, incSpan := telemetry.Tracer().Start(ctx, "incident.run",
 		trace.WithAttributes(
 			attribute.String("opspi.incident_id", inc.ID),
@@ -133,6 +170,8 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 			attribute.String("opspi.alert_fingerprint", inc.AlertFingerprint),
 			attribute.String("opspi.service", inc.Service),
 			attribute.String("opspi.severity", inc.Severity),
+			attribute.Bool("opspi.fork_join_enabled", forkJoin),
+			attribute.String("opspi.execution_mode", executionMode),
 		),
 	)
 	startedAt := time.Now()
@@ -240,6 +279,16 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		}
 	}
 
+	if !forkJoin {
+		status, tokens, err := s.runSingleBranch(ctx, inc, &mainLeafID, opts, tracker, makeEventHandler)
+		finalStatus = status
+		if tokens > totalTokens {
+			totalTokens = tokens
+		}
+		finalErr = err
+		return
+	}
+
 	// =========================================================================
 	// STAGE 1: Triage on main branch -> produces 1..3 structured hypotheses
 	// =========================================================================
@@ -255,15 +304,16 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 	triageStart := time.Now()
 	triageSlot := tracker.startStage("triage", "main")
 	triageRaw, err := s.sidecar.Run(triageCtx, sidecar.RunParams{
-		IncidentID: inc.ID,
-		AlertName:  inc.AlertName,
-		Service:    inc.Service,
-		Severity:   inc.Severity,
-		Summary:    inc.Summary,
-		Branch:     "main",
-		Phase:      "triage",
-		Stage:      "triage",
-		Budget:     sidecar.RunBudget{MaxSteps: 4, TimeoutMS: 20000},
+		IncidentID:     inc.ID,
+		AlertName:      inc.AlertName,
+		Service:        inc.Service,
+		Severity:       inc.Severity,
+		Summary:        inc.Summary,
+		Branch:         "main",
+		Phase:          "triage",
+		Stage:          "triage",
+		HarnessEnabled: opts.HarnessEnabled,
+		Budget:         sidecar.RunBudget{MaxSteps: 4, TimeoutMS: 20000},
 	}, makeEventHandler("main", &mainLeafID, triageSlot))
 	tracker.recordResultJSON(triageSlot, triageRaw)
 	tracker.finalizeStage(triageSlot, time.Since(triageStart), stageStatusFromErr(ctx, err))
@@ -351,16 +401,17 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 			}
 
 			raw, bErr := s.sidecar.Run(branchCtx, sidecar.RunParams{
-				IncidentID: inc.ID,
-				AlertName:  inc.AlertName,
-				Service:    inc.Service,
-				Severity:   inc.Severity,
-				Summary:    inc.Summary,
-				Branch:     h.BranchName,
-				Phase:      "investigate",
-				Stage:      "investigate_branch",
-				Hypothesis: &h,
-				Budget:     sidecar.RunBudget{MaxSteps: 5, TimeoutMS: int(s.branchTimeout.Milliseconds())},
+				IncidentID:     inc.ID,
+				AlertName:      inc.AlertName,
+				Service:        inc.Service,
+				Severity:       inc.Severity,
+				Summary:        inc.Summary,
+				Branch:         h.BranchName,
+				Phase:          "investigate",
+				Stage:          "investigate_branch",
+				HarnessEnabled: opts.HarnessEnabled,
+				Hypothesis:     &h,
+				Budget:         sidecar.RunBudget{MaxSteps: 5, TimeoutMS: int(s.branchTimeout.Milliseconds())},
 			}, makeEventHandler(h.BranchName, &branchLeaf, slot))
 			tracker.recordResultJSON(slot, raw)
 			tracker.finalizeStage(slot, time.Since(branchStart), stageStatusFromErr(branchCtx, bErr))
@@ -475,6 +526,7 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		Branch:         "main",
 		Phase:          "verify",
 		Stage:          "merge",
+		HarnessEnabled: opts.HarnessEnabled,
 		BranchFindings: findings,
 		Budget:         sidecar.RunBudget{MaxSteps: 5, TimeoutMS: 60000},
 	}, makeEventHandler("main", &mainLeafID, mergeSlot))
@@ -514,6 +566,78 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		Payload:  donePayload,
 		Terminal: true,
 	})
+}
+
+func (s *Scheduler) runSingleBranch(
+	ctx context.Context,
+	inc store.Incident,
+	mainLeafID **string,
+	opts runOptions,
+	tracker *incidentMetricsTracker,
+	makeEventHandler func(branchName string, parentPtr **string, stageSlot int) func(sidecar.EventPayload),
+) (string, int, error) {
+	singleCtx, singleSpan := telemetry.Tracer().Start(ctx, "incident.single",
+		trace.WithAttributes(
+			attribute.String("opspi.incident_id", inc.ID),
+			attribute.String("opspi.tenant_id", inc.TenantID),
+			attribute.String("opspi.branch", "main"),
+			attribute.String("opspi.stage", "full"),
+			attribute.String("opspi.phase", "triage"),
+			attribute.Bool("opspi.fork_join_enabled", false),
+			attribute.String("opspi.execution_mode", "single_branch"),
+		),
+	)
+	singleStart := time.Now()
+	singleSlot := tracker.startStage("full", "main")
+	result, err := s.sidecar.Run(singleCtx, sidecar.RunParams{
+		IncidentID:     inc.ID,
+		AlertName:      inc.AlertName,
+		Service:        inc.Service,
+		Severity:       inc.Severity,
+		Summary:        inc.Summary,
+		Branch:         "main",
+		Phase:          "triage",
+		Stage:          "",
+		HarnessEnabled: opts.HarnessEnabled,
+		Budget:         sidecar.RunBudget{MaxSteps: 12, TimeoutMS: 60000},
+	}, makeEventHandler("main", mainLeafID, singleSlot))
+	elapsed := time.Since(singleStart)
+	tracker.recordResultJSON(singleSlot, result)
+	tracker.finalizeStage(singleSlot, elapsed, stageStatusFromErr(ctx, err))
+	tracker.setPhaseDuration("investigate", elapsed)
+	s.flushMetrics(inc.ID, tracker)
+
+	if s.handleStageFailure(ctx, inc.ID, *mainLeafID, err) {
+		if ctx.Err() != nil {
+			singleSpan.SetAttributes(attribute.Bool("opspi.cancelled", true))
+			telemetry.RecordError(singleSpan, ctx.Err())
+			singleSpan.End()
+			return store.StatusCancelled, tracker.snapshot(time.Now()).TotalTokens, ctx.Err()
+		}
+		telemetry.RecordError(singleSpan, err)
+		singleSpan.End()
+		return store.StatusFailed, tracker.snapshot(time.Now()).TotalTokens, err
+	}
+
+	totalTokens := tracker.snapshot(time.Now()).TotalTokens
+	if latest, gErr := s.store.GetIncident(context.Background(), inc.TenantID, inc.ID); gErr == nil && latest.TotalTokens > totalTokens {
+		totalTokens = latest.TotalTokens
+	}
+	if extracted := extractTotalTokens(result); extracted > totalTokens {
+		totalTokens = extracted
+	}
+	singleSpan.SetAttributes(attribute.Int("opspi.total_tokens", totalTokens))
+	singleSpan.End()
+
+	_ = s.store.UpdateIncidentState(context.Background(), inc.ID, store.StatusCompleted, "", *mainLeafID, result, "")
+	donePayload, _ := json.Marshal(map[string]any{"incident_id": inc.ID, "result": json.RawMessage(result)})
+	_, _ = s.bus.Publish(context.Background(), inc.ID, eventbus.StreamEvent{
+		Type:     "done",
+		Branch:   "main",
+		Payload:  donePayload,
+		Terminal: true,
+	})
+	return store.StatusCompleted, totalTokens, nil
 }
 
 func (s *Scheduler) handleStageFailure(ctx context.Context, incidentID string, leafID *string, err error) bool {

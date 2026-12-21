@@ -77,11 +77,12 @@ func main() {
 		gateway.WithMaxInlineBytes(maxInline),
 	)
 	harnessEnabled := envBool("OPSPI_HARNESS_ENABLED", true)
+	forkJoinEnabled := envBool("OPSPI_FORK_JOIN_ENABLED", true)
 	mgr := sidecar.NewManager("node", sidecarScript, gw).
 		WithMode(envOr("OPSPI_SIDECAR_MODE", "mock")).
 		WithHarnessEnabled(harnessEnabled)
-	log.Printf("[opspi] harness extensions enabled: %v", harnessEnabled)
-	sched := scheduler.New(st, bus, mgr, 8)
+	log.Printf("[opspi] harness extensions enabled: %v, fork-join enabled: %v", harnessEnabled, forkJoinEnabled)
+	sched := scheduler.New(st, bus, mgr, 8).WithForkJoinEnabled(forkJoinEnabled)
 	recoveryPolicy := scheduler.ParseRecoveryPolicy(os.Getenv("OPSPI_RECOVERY_POLICY"))
 	recoverCtx, recoverCancel := context.WithTimeout(ctx, 30*time.Second)
 	report, err := sched.Recover(recoverCtx, scheduler.RecoveryOptions{

@@ -39,6 +39,8 @@ type ToolExecutor interface {
 // human-in-the-loop approval suspension, automatic artifact offloading, and PII/secret redaction.
 type Gateway struct {
 	labBaseURL      string
+	labOrderURL     string
+	labInventoryURL string
 	httpClient      *http.Client
 	sem             chan struct{}
 	store           store.Store
@@ -63,6 +65,17 @@ func WithMaxInlineBytes(n int) Option {
 	return func(g *Gateway) {
 		if n > 0 {
 			g.maxInlineBytes = n
+		}
+	}
+}
+
+func WithServiceURLs(orderURL, inventoryURL string) Option {
+	return func(g *Gateway) {
+		if u := strings.TrimRight(strings.TrimSpace(orderURL), "/"); u != "" {
+			g.labOrderURL = u
+		}
+		if u := strings.TrimRight(strings.TrimSpace(inventoryURL), "/"); u != "" {
+			g.labInventoryURL = u
 		}
 	}
 }
@@ -463,8 +476,14 @@ func isWriteTool(name string) bool {
 func (g *Gateway) serviceBaseURL(service string) string {
 	switch service {
 	case "order":
+		if g.labOrderURL != "" {
+			return g.labOrderURL
+		}
 		return "http://127.0.0.1:8082"
 	case "inventory":
+		if g.labInventoryURL != "" {
+			return g.labInventoryURL
+		}
 		return "http://127.0.0.1:8083"
 	default:
 		if g.labBaseURL != "" {
