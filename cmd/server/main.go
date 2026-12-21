@@ -19,6 +19,7 @@ import (
 	"github.com/opspi/opspi/internal/scheduler"
 	"github.com/opspi/opspi/internal/sidecar"
 	"github.com/opspi/opspi/internal/store"
+	"github.com/opspi/opspi/internal/web"
 )
 
 func main() {
@@ -80,6 +81,7 @@ func main() {
 		RateRPS:    envFloat("OPSPI_RATE_RPS", 20),
 		RateBurst:  envInt("OPSPI_RATE_BURST", 40),
 		LabBaseURL: labURL,
+		UIHandler:  web.Handler(),
 	})
 
 	srv := &http.Server{
@@ -89,7 +91,11 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[opspi] control plane listening on %s (sidecar=%s, lab=%s)", addr, sidecarScript, labURL)
+		consoleURL := "http://" + addr + "/"
+		if strings.HasPrefix(addr, ":") {
+			consoleURL = "http://127.0.0.1" + addr + "/"
+		}
+		log.Printf("[opspi] control plane listening on %s (console=%s, sidecar=%s, lab=%s)", addr, consoleURL, sidecarScript, labURL)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}

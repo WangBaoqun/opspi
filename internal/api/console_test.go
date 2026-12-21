@@ -16,6 +16,7 @@ import (
 	"github.com/opspi/opspi/internal/eventbus"
 	"github.com/opspi/opspi/internal/scheduler"
 	"github.com/opspi/opspi/internal/store"
+	"github.com/opspi/opspi/internal/web"
 )
 
 func newClosedLocalURL(t *testing.T) string {
@@ -438,5 +439,91 @@ func TestLabEndpointsDegradeGracefullyWhenOffline(t *testing.T) {
 	}
 	if fBody.OK || fBody.LabReachable || !fBody.CheckoutTriggered || fBody.Error == "" {
 		t.Fatalf("unexpected offline fault response: %+v", fBody)
+	}
+}
+
+func TestRealWebConsoleIntegrationWithAuth(t *testing.T) {
+	srv := newConsoleTestServer(t, nil, api.Config{
+		APIKeys:   map[string]string{"ops-secret": "team-a"},
+		UIHandler: web.Handler(),
+	})
+
+	// Public GET / and GET /index.html serve the real embedded OpsPi Console HTML without auth.
+	for _, path := range []string{"/", "/index.html"} {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", path, resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+			t.Fatalf("GET %s expected text/html; charset=utf-8, got %q", path, ct)
+		}
+		text := string(body)
+		if !strings.Contains(text, "OpsPi 运维控制台") || !strings.Contains(text, "Go Control Plane · Pi Harness · Fork-Join") {
+			t.Fatalf("GET %s did not return real OpsPi Console HTML", path)
+		}
+	}
+
+	// API endpoint rejects unauthenticated request with 401.
+	unauthResp, err := http.Get(srv.URL + "/api/v1/incidents")
+	if err != nil {
+		t.Fatalf("GET /api/v1/incidents (no key) failed: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without API key, got %d", unauthResp.StatusCode)
+	}
+
+	// API endpoint succeeds with valid Bearer API key.
+	authReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/incidents", nil)
+	authReq.Header.Set("Authorization", "Bearer ops-secret")
+	authResp, err := http.DefaultClient.Do(authReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/incidents (with key) failed: %v", err)
+	}
+	authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid API key, got %d", authResp.StatusCode)
+	}
+}
+
+func TestLabFaultRedactsSecretStraddlingLimit(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /debug/fault", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"service": "order", "active_fault": "slow_sql"})
+	})
+	mux.HandleFunc("GET /api/checkout", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		// Place api_key starting right before byte 512 so its value straddles the 512B truncation boundary.
+		_, _ = w.Write([]byte(strings.Repeat("a", 500) + " api_key=sk-straddle-secret-987654321"))
+	})
+	mock := httptest.NewServer(mux)
+	t.Cleanup(mock.Close)
+
+	srv := newConsoleTestServer(t, nil, api.Config{
+		LabBaseURL:  mock.URL,
+		LabOrderURL: mock.URL,
+	})
+
+	resp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/lab/fault", "team-a", map[string]any{
+		"fault":            "slow_sql",
+		"trigger_checkout": true,
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var res struct {
+		CheckoutBody string `json:"checkout_body"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if strings.Contains(res.CheckoutBody, "sk-straddle") || !strings.Contains(res.CheckoutBody, "[REDACTED]") {
+		t.Fatalf("expected straddling secret to be fully redacted before truncation, got len=%d tail=%q", len(res.CheckoutBody), res.CheckoutBody[len(res.CheckoutBody)-40:])
 	}
 }

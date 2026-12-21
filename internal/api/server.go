@@ -594,7 +594,7 @@ func (s *Server) handleLabFault(w http.ResponseWriter, r *http.Request) {
 				respBody.OK = false
 				errs = append(errs, "checkout: "+err.Error())
 			} else {
-				raw, _ := io.ReadAll(io.LimitReader(cResp.Body, maxCheckoutBodyBytes+1))
+				raw, _ := io.ReadAll(io.LimitReader(cResp.Body, 4096))
 				cResp.Body.Close()
 				respBody.LabReachable = true
 				respBody.CheckoutStatus = cResp.StatusCode

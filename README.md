@@ -38,7 +38,17 @@ curl -i http://127.0.0.1:8081/api/checkout
   make run-server
   ```
 
-### 4. 体验 Fork-Join 并行排查、剪枝、Artifact 回读与审批自愈
+### 4. 打开内置单页运维控制台（零构建依赖 / 离线可用）
+启动 `make run-server` 后，直接浏览器访问：
+- `http://127.0.0.1:8090/`（或 `http://127.0.0.1:8090/index.html`）
+
+控制台已通过 Go `//go:embed` 内置到控制面二进制中，支持：
+- **实时靶场监控与一键演练**：查看 `gateway` / `order` / `inventory` 健康状态、延迟与错误数，一键「注入并打流」或「一键注入并排障」。
+- **实时 SSE 事件流与断点续传**：基于 `fetch()` + `ReadableStream`，支持 `X-Tenant-ID`、可选 `Authorization: Bearer <key>`、按分支过滤及 `Last-Event-ID` 模拟断线续传。
+- **Fork-Join Session Tree 可视化**：直观展示 `main` 主干分叉为并行 `hyp-*` 分支后的合并（`merged`）与剪枝（`pruned`）状态及 pinned 证据节点。
+- **HITL 人工审批与 Artifact 审计**：在线批准/拒绝 `k8s_rollback` 等高危写操作并联动靶场自愈，点击 `artifact_id` 抽屉审计卸载的原始大日志与 `evidence_verification` 证据链校验结果。
+
+### 5. 体验 Fork-Join 并行排查、剪枝、Artifact 回读与审批自愈
 ```bash
 # 异步提交排障任务（202 Accepted，活跃态同指纹自动幂等去重）
 curl -s -X POST http://127.0.0.1:8090/api/v1/incidents \
