@@ -11,6 +11,11 @@
 
 import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import { createDoomLoopGuardExtension } from "./doom-loop-guard.mjs";
+import {
+  createEvidenceBlackboardExtension,
+  createEvidenceLedger,
+} from "./evidence-blackboard.mjs";
+import { createEvidenceVerifierExtension } from "./evidence-verifier.mjs";
 import { createPhaseGateExtension, resolveInitialPhase } from "./phase-gate.mjs";
 
 const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
@@ -39,7 +44,7 @@ export function isHarnessEnabled(params = {}) {
  * - `guardEvents`: structured guard interventions emitted during this session
  * - `completedTools`: successful tool names observed via `tool_result`
  * - `doomLoop`: sliding-window tracker state
- * - `evidence` / `verifier`: reserved slots for Ticket 03 evidence blackboard & verifier
+ * - `evidence` / `verifier`: shared Evidence Observation Ledger & terminal verifier state
  */
 export function createHarnessContext({
   incidentId = "unknown",
@@ -59,7 +64,7 @@ export function createHarnessContext({
     guardEvents: [],
     completedTools: new Set(),
     doomLoop: null,
-    evidence: [],
+    evidence: createEvidenceLedger(branchFindings),
     verifier: null,
     ...state,
   };
@@ -129,6 +134,14 @@ export function createHarnessExtensions(harnessCtx, options = {}) {
     {
       name: "opspi-doom-loop-guard",
       factory: createDoomLoopGuardExtension(harnessCtx, options.doomLoop),
+    },
+    {
+      name: "opspi-evidence-blackboard",
+      factory: createEvidenceBlackboardExtension(harnessCtx, options.evidenceBlackboard),
+    },
+    {
+      name: "opspi-evidence-verifier",
+      factory: createEvidenceVerifierExtension(harnessCtx, options.evidenceVerifier),
     },
   ];
 

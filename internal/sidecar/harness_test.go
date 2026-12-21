@@ -182,3 +182,151 @@ func TestSidecarHarnessDoomLoopGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestSidecarEvidenceVerifierAndRetry(t *testing.T) {
+	script := filepath.Join("..", "..", "sidecar-pi", "src", "rpc-bridge.mjs")
+	gw := gateway.New("http://127.0.0.1:18999", 4)
+
+	// 1. investigate_branch: fabricated commit/metric is rejected, then retried with real evidence.
+	{
+		mgr := NewManager("node", script, gw).WithMode("pi-scripted")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		var events []EventPayload
+		raw, err := mgr.Run(ctx, RunParams{
+			IncidentID:     "inc-t03-branch-ev",
+			AlertName:      "FabricatedEvidence",
+			Service:        "gateway",
+			Branch:         "hyp-order-db",
+			Phase:          "investigate",
+			Stage:          "investigate_branch",
+			ScriptScenario: "fabricated-evidence",
+			Hypothesis: &Hypothesis{
+				BranchName:    "hyp-order-db",
+				Hypothesis:    "Order slow SQL",
+				TargetService: "order",
+			},
+		}, func(ev EventPayload) {
+			events = append(events, ev)
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		var bf BranchFinding
+		if err := json.Unmarshal(raw, &bf); err != nil {
+			t.Fatalf("unmarshal branch finding: %v", err)
+		}
+		if bf.EvidenceVerification == nil || bf.EvidenceVerification.Status != "verified_after_retry" || bf.EvidenceVerification.Retries != 1 {
+			t.Fatalf("expected verified_after_retry with retries=1, got %+v", bf.EvidenceVerification)
+		}
+
+		var sawRejected, sawVerified bool
+		for _, ev := range events {
+			if ev.Type == "evidence_rejected" {
+				sawRejected = true
+			}
+			if ev.Type == "evidence_verified" && strings.Contains(string(ev.Payload), `"verified_after_retry"`) {
+				sawVerified = true
+			}
+		}
+		if !sawRejected || !sawVerified {
+			t.Fatalf("expected evidence_rejected and evidence_verified events (sawRejected=%v sawVerified=%v)", sawRejected, sawVerified)
+		}
+	}
+
+	// 2. merge: fabricated report is rejected, then retried citing real branch_findings evidence.
+	{
+		mgr := NewManager("node", script, gw).WithMode("pi-scripted")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		var events []EventPayload
+		raw, err := mgr.Run(ctx, RunParams{
+			IncidentID:     "inc-t03-merge-ev",
+			AlertName:      "FabricatedReport",
+			Service:        "gateway",
+			Branch:         "main",
+			Phase:          "verify",
+			Stage:          "merge",
+			ScriptScenario: "fabricated-report",
+			BranchFindings: []BranchFinding{
+				{
+					BranchName:    "hyp-order-db",
+					TargetService: "order",
+					Confirmed:     true,
+					Confidence:    0.94,
+					Summary:       "Confirmed order slow SQL",
+					Evidence:      []string{"artifact:art-real-1", "recent_commit_a1b2c3d"},
+					ArtifactIDs:   []string{"art-real-1"},
+				},
+			},
+		}, func(ev EventPayload) {
+			events = append(events, ev)
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		var report struct {
+			EvidenceVerification *EvidenceVerification `json:"evidence_verification"`
+		}
+		if err := json.Unmarshal(raw, &report); err != nil {
+			t.Fatalf("unmarshal report: %v", err)
+		}
+		if report.EvidenceVerification == nil || report.EvidenceVerification.Status != "verified_after_retry" {
+			t.Fatalf("expected report verified_after_retry, got %+v", report.EvidenceVerification)
+		}
+		var sawRejected bool
+		for _, ev := range events {
+			if ev.Type == "evidence_rejected" {
+				sawRejected = true
+			}
+		}
+		if !sawRejected {
+			t.Fatalf("expected evidence_rejected event on merge stage")
+		}
+	}
+
+	// 3. Baseline mode (OPSPI_HARNESS_ENABLED=false): skips evidence verifier cleanly.
+	{
+		mgr := NewManager("node", script, gw).WithMode("pi-scripted").WithHarnessEnabled(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		var events []EventPayload
+		raw, err := mgr.Run(ctx, RunParams{
+			IncidentID:     "inc-t03-ev-off",
+			AlertName:      "BaselineEvidence",
+			Service:        "gateway",
+			Branch:         "hyp-order-db",
+			Phase:          "investigate",
+			Stage:          "investigate_branch",
+			HarnessEnabled: boolPtr(false),
+			ScriptScenario: "fabricated-evidence",
+			Hypothesis: &Hypothesis{
+				BranchName:    "hyp-order-db",
+				Hypothesis:    "Order slow SQL",
+				TargetService: "order",
+			},
+		}, func(ev EventPayload) {
+			events = append(events, ev)
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var bf BranchFinding
+		if err := json.Unmarshal(raw, &bf); err != nil {
+			t.Fatalf("unmarshal branch finding: %v", err)
+		}
+		if bf.EvidenceVerification != nil {
+			t.Fatalf("expected nil evidence_verification in baseline mode, got %+v", bf.EvidenceVerification)
+		}
+		for _, ev := range events {
+			if ev.Type == "evidence_rejected" || ev.Type == "evidence_verified" {
+				t.Fatalf("expected zero verifier events in baseline mode, got %s", ev.Type)
+			}
+		}
+	}
+}

@@ -36,16 +36,24 @@ type TriageResult struct {
 	Hypotheses []Hypothesis `json:"hypotheses"`
 }
 
+type EvidenceVerification struct {
+	Status          string   `json:"status"`
+	CheckedCount    int      `json:"checked_count"`
+	UnverifiedItems []string `json:"unverified_items"`
+	Retries         int      `json:"retries"`
+}
+
 type BranchFinding struct {
-	BranchName    string   `json:"branch_name"`
-	Hypothesis    string   `json:"hypothesis"`
-	TargetService string   `json:"target_service"`
-	Confirmed     bool     `json:"confirmed"`
-	Confidence    float64  `json:"confidence"`
-	Summary       string   `json:"summary"`
-	Evidence      []string `json:"evidence,omitempty"`
-	ArtifactIDs   []string `json:"artifact_ids,omitempty"`
-	Error         string   `json:"error,omitempty"`
+	BranchName           string                `json:"branch_name"`
+	Hypothesis           string                `json:"hypothesis"`
+	TargetService        string                `json:"target_service"`
+	Confirmed            bool                  `json:"confirmed"`
+	Confidence           float64               `json:"confidence"`
+	Summary              string                `json:"summary"`
+	Evidence             []string              `json:"evidence,omitempty"`
+	ArtifactIDs          []string              `json:"artifact_ids,omitempty"`
+	EvidenceVerification *EvidenceVerification `json:"evidence_verification,omitempty"`
+	Error                string                `json:"error,omitempty"`
 }
 
 type RunParams struct {
@@ -72,7 +80,7 @@ type AbortParams struct {
 
 type EventPayload struct {
 	Seq     int64           `json:"seq"`
-	Type    string          `json:"type"` // phase_change | text_delta | tool_call | tool_result | harness_guard | doom_loop_triggered | fork_started | fork_joined | final_report | error
+	Type    string          `json:"type"` // phase_change | text_delta | tool_call | tool_result | harness_guard | doom_loop_triggered | evidence_verified | evidence_rejected | fork_started | fork_joined | final_report | error
 	Branch  string          `json:"branch"`
 	Phase   string          `json:"phase,omitempty"`
 	Delta   string          `json:"delta,omitempty"`

@@ -16,6 +16,7 @@ import {
   createHarnessResourceLoader,
   isHarnessEnabled,
 } from "./extensions/index.mjs";
+import { getVerificationSummary } from "./extensions/evidence-verifier.mjs";
 
 /**
  * Official `@earendil-works/pi-coding-agent@1.10.0` runner with pluggable OpsPi Harness extensions.
@@ -65,6 +66,7 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
     branch,
     execGatewayTool,
     captured,
+    harnessCtx,
   });
 
   let runtime;
@@ -209,7 +211,7 @@ async function createRealModelRuntime() {
   return { runtime, model };
 }
 
-function buildStageTools({ stage, incidentId, branch, execGatewayTool, captured }) {
+function buildStageTools({ stage, incidentId, branch, execGatewayTool, captured, harnessCtx }) {
   const wrapGateway = (name, label, description, risk, parameters, onResult) => ({
     name,
     label,
@@ -237,7 +239,7 @@ function buildStageTools({ stage, incidentId, branch, execGatewayTool, captured 
     wrapGateway(
       "query_metrics",
       "Query Metrics",
-      "Fetch live latency, error count, QPS, and active fault state for a microservice.",
+      "Fetch live latency, error count, and QPS metrics for a microservice.",
       "read_only",
       Type.Object({ service: Type.String({ description: "gateway | order | inventory" }) }),
     ),
@@ -332,9 +334,11 @@ function buildStageTools({ stage, incidentId, branch, execGatewayTool, captured 
       artifact_ids: Type.Optional(Type.Array(Type.String())),
     }),
     async execute(_id, args) {
+      const evidenceVerification = getVerificationSummary(harnessCtx);
       captured.branchFinding = {
         ...args,
         artifact_ids: Array.from(new Set([...(args.artifact_ids || []), ...captured.artifactIds])),
+        ...(evidenceVerification ? { evidence_verification: evidenceVerification } : {}),
       };
       return { content: [{ type: "text", text: "Branch finding recorded." }], details: captured.branchFinding };
     },
@@ -351,8 +355,12 @@ function buildStageTools({ stage, incidentId, branch, execGatewayTool, captured 
       cited_evidence: Type.Optional(Type.Array(Type.String())),
     }),
     async execute(_id, args) {
-      captured.finalReport = args;
-      return { content: [{ type: "text", text: "Final report recorded." }], details: args };
+      const evidenceVerification = getVerificationSummary(harnessCtx);
+      captured.finalReport = {
+        ...args,
+        ...(evidenceVerification ? { evidence_verification: evidenceVerification } : {}),
+      };
+      return { content: [{ type: "text", text: "Final report recorded." }], details: captured.finalReport };
     },
   };
 
@@ -483,6 +491,75 @@ function buildScriptedFauxProvider({
     return faux;
   }
 
+  if (stage === "investigate_branch" && scenario === "fabricated-evidence") {
+    const branchName = hypothesis?.branch_name || "hyp-order-db";
+    const targetSvc = hypothesis?.target_service || "order";
+    const isOrderBranch = targetSvc === "order" || branchName.includes("order");
+    let readArtifactDone = false;
+    let attemptedFabricated = false;
+
+    const nextStep = () => {
+      if (captured.artifactIds.length > 0 && !readArtifactDone) {
+        readArtifactDone = true;
+        return fauxAssistantMessage([
+          fauxToolCall("read_artifact", {
+            artifact_id: captured.artifactIds[0],
+            offset: 0,
+            limit: 256,
+          }),
+        ]);
+      }
+      if (isOrderBranch && !attemptedFabricated) {
+        attemptedFabricated = true;
+        return fauxAssistantMessage([
+          fauxToolCall("submit_branch_finding", {
+            branch_name: branchName,
+            hypothesis: hypothesis?.hypothesis || "",
+            target_service: targetSvc,
+            confirmed: true,
+            confidence: 0.91,
+            summary: "Attempting submission with fabricated commit and metric.",
+            evidence: ["recent_commit_dead999", "avg_latency_ms=9999"],
+          }),
+        ]);
+      }
+      if (!captured.branchFinding) {
+        const realEvidence = isOrderBranch
+          ? captured.artifactIds.length > 0
+            ? [`artifact:${captured.artifactIds[0]}`, "order_logs", "recent_commit_a1b2c3d"]
+            : ["order_logs", "recent_commit_a1b2c3d"]
+          : ["inventory_healthy"];
+        return fauxAssistantMessage([
+          fauxToolCall("submit_branch_finding", {
+            branch_name: branchName,
+            hypothesis: hypothesis?.hypothesis || "",
+            target_service: targetSvc,
+            confirmed: isOrderBranch,
+            confidence: isOrderBranch ? 0.94 : 0.14,
+            summary: isOrderBranch
+              ? "Confirmed anomaly in order service after correcting evidence citations."
+              : "Inventory service healthy; hypothesis disproved.",
+            evidence: realEvidence,
+            artifact_ids: captured.artifactIds,
+          }),
+        ]);
+      }
+      return fauxAssistantMessage(`Branch ${branchName} verified and finished.`);
+    };
+
+    faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("query_logs", { service: targetSvc }),
+        fauxToolCall("git_recent_commits", {}),
+      ]),
+      nextStep,
+      nextStep,
+      nextStep,
+      nextStep,
+    ]);
+    return faux;
+  }
+
   if (stage === "investigate_branch") {
     const branchName = hypothesis?.branch_name || "hyp-order-db";
     const targetSvc = hypothesis?.target_service || "order";
@@ -546,6 +623,34 @@ function buildScriptedFauxProvider({
   // Merge / single-pass stage: inspect joined findings, attempt k8s_rollback (approval gate), submit report.
   const confirmed = (branchFindings || []).find((f) => f.confirmed) || branchFindings?.[0];
   const suspected = confirmed?.target_service || "order";
+  if (stage === "merge" && scenario === "fabricated-report") {
+    faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("k8s_rollback", { deployment: suspected, revision: 12 }),
+      ]),
+      () =>
+        fauxAssistantMessage([
+          fauxToolCall("submit_root_cause_report", {
+            root_cause: confirmed?.summary || "Order service slow SQL / regression",
+            suspected_service: suspected,
+            conclusion: "Initial draft citing fabricated artifact and commit.",
+            cited_evidence: ["artifact:art-fake-999", "recent_commit_bad1234"],
+          }),
+        ]),
+      () =>
+        fauxAssistantMessage([
+          fauxToolCall("submit_root_cause_report", {
+            root_cause: confirmed?.summary || "Order service slow SQL / regression",
+            suspected_service: suspected,
+            conclusion: `Pi SDK (${stage || "full"}) converged after verifier retry; remediation=${captured.remediationStatus}.`,
+            cited_evidence: confirmed?.evidence || ["order_logs"],
+          }),
+        ]),
+      fauxAssistantMessage("Root-cause report verified after retry and submitted."),
+    ]);
+    return faux;
+  }
+
   faux.setResponses([
     fauxAssistantMessage([
       fauxToolCall("k8s_rollback", { deployment: suspected, revision: 12 }),
@@ -614,6 +719,7 @@ function extractStageOutput({
       }
     );
   }
+  const evidenceVerification = harnessEnabled ? getVerificationSummary(harnessCtx) : null;
   if (stage === "investigate_branch") {
     return (
       captured.branchFinding || {
@@ -624,6 +730,7 @@ function extractStageOutput({
         confidence: 0.2,
         summary: "Branch completed without structured finding.",
         artifact_ids: captured.artifactIds,
+        ...(evidenceVerification ? { evidence_verification: evidenceVerification } : {}),
       }
     );
   }
@@ -635,6 +742,7 @@ function extractStageOutput({
     engine: "pi-coding-agent@1.10.0",
     harness_enabled: harnessEnabled,
     guard_events_count: harnessCtx?.state?.guardEvents?.length || 0,
+    ...(evidenceVerification ? { evidence_verification: evidenceVerification } : {}),
     suspected_service: captured.finalReport?.suspected_service || "order",
     root_cause: captured.finalReport?.root_cause || "unknown",
     remediation_status: captured.remediationStatus,
