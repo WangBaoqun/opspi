@@ -12,6 +12,7 @@ import (
 
 	"github.com/opspi/opspi/internal/eventbus"
 	"github.com/opspi/opspi/internal/store"
+	"github.com/opspi/opspi/lab/scenarios"
 )
 
 func TestGitRecentCommitsMultiServiceWithDistractors(t *testing.T) {
@@ -30,9 +31,10 @@ func TestGitRecentCommitsMultiServiceWithDistractors(t *testing.T) {
 	}
 
 	lower := strings.ToLower(string(raw))
-	for _, forbidden := range []string{"slow_sql", "code_500", "conn_pool", "redis_timeout", "bad_config", "is_root_cause", "suspect"} {
-		if strings.Contains(lower, forbidden) {
-			t.Fatalf("git_recent_commits leaked %q: %s", forbidden, string(raw))
+	forbidden := append(scenarios.Names(), "is_root_cause", "suspect", "red_herring", "distractor")
+	for _, word := range forbidden {
+		if strings.Contains(lower, word) {
+			t.Fatalf("git_recent_commits leaked %q: %s", word, string(raw))
 		}
 	}
 
@@ -72,6 +74,102 @@ func TestGitRecentCommitsMultiServiceWithDistractors(t *testing.T) {
 	}
 	if !sawDistractor {
 		t.Fatalf("expected normal distractor releases in recent_deploys, got %+v", decoded.RecentDeploys)
+	}
+}
+
+func TestGitRecentCommitsServiceFilterAndOffloadReadback(t *testing.T) {
+	gw := New("http://127.0.0.1:18999", 4)
+	expectedCommits := map[string]string{
+		"gateway":   "c5e81d3",
+		"order":     "5a6c8e2",
+		"inventory": "0a8b5d3",
+	}
+	forbidden := append(scenarios.Names(), "is_root_cause", "suspect", "red_herring")
+	for svc, wantCommit := range expectedCommits {
+		args, _ := json.Marshal(map[string]string{"service": svc})
+		res, err := gw.Execute(context.Background(), "inc-filter", "tc-"+svc, "git_recent_commits", "read_only", args)
+		if err != nil {
+			t.Fatalf("git_recent_commits(%s) failed: %v", svc, err)
+		}
+		raw, _ := json.Marshal(res)
+		if len(raw) > gw.maxInlineBytes {
+			t.Fatalf("expected filtered git_recent_commits(%s) <= %d bytes, got %d", svc, gw.maxInlineBytes, len(raw))
+		}
+		lower := strings.ToLower(string(raw))
+		for _, word := range forbidden {
+			if strings.Contains(lower, word) {
+				t.Fatalf("filtered git_recent_commits(%s) leaked %q", svc, word)
+			}
+		}
+		if !strings.Contains(string(raw), wantCommit) {
+			t.Fatalf("expected commit %q for service %s, got %s", wantCommit, svc, string(raw))
+		}
+	}
+
+	// Verify >2KB noisy logs automatically offload and support chunked read_artifact recovery.
+	var noise []string
+	for i := 0; i < 20; i++ {
+		noise = append(noise, "2026-12-21T14:30:00Z [INFO] [order] heartbeat worker=pool-01 status=ok component=invoice-exporter req_bytes=512 resp_bytes=1280")
+	}
+	buried := "2026-12-21T14:30:01Z [ERROR] [order] fatal heap allocation failure: runtime out of memory delta_mb=1920"
+	noise = append(noise, buried)
+	for i := 0; i < 22; i++ {
+		noise = append(noise, "2026-12-21T14:30:02Z [INFO] [order] heartbeat worker=pool-02 status=ok component=invoice-exporter req_bytes=640 resp_bytes=1400")
+	}
+
+	fakeLab := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"service": "order", "logs": noise})
+	}))
+	defer fakeLab.Close()
+
+	st := store.NewMemoryStore()
+	bus := eventbus.NewMemoryBus()
+	defer st.Close()
+	defer bus.Close()
+
+	inc, _, err := st.CreateOrReuseActiveIncident(context.Background(), store.Incident{
+		TenantID:         "team-a",
+		AlertFingerprint: "order:noise",
+		AlertName:        "OrderCrashUnderLogBurst",
+		Service:          "gateway",
+		Severity:         "P0",
+	})
+	if err != nil {
+		t.Fatalf("create incident: %v", err)
+	}
+
+	gw2 := New(fakeLab.URL, 4, WithApprovalBackend(st, bus, 5*time.Second))
+	res, err := gw2.Execute(context.Background(), inc.ID, "tc-noise", "query_logs", "read_only", json.RawMessage(`{"service":"gateway"}`))
+	if err != nil {
+		t.Fatalf("query_logs failed: %v", err)
+	}
+	m, ok := res.(map[string]any)
+	if !ok || m["offloaded"] != true {
+		t.Fatalf("expected offloaded=true for >2KB noisy logs, got %+v", res)
+	}
+	artID, _ := m["artifact_id"].(string)
+	preview, _ := m["preview"].(string)
+	if strings.Contains(preview, "runtime out of memory") {
+		t.Fatalf("expected buried error not to appear in initial 400B preview")
+	}
+	highlights, _ := m["anomaly_highlights"].([]string)
+	var sawHighlight bool
+	for _, h := range highlights {
+		if strings.Contains(h, "runtime out of memory") {
+			sawHighlight = true
+		}
+	}
+	if !sawHighlight {
+		t.Fatalf("expected buried error in anomaly_highlights, got %v", highlights)
+	}
+	chunkRes, err := gw2.Execute(context.Background(), inc.ID, "tc-read", "read_artifact", "read_only", json.RawMessage(`{"artifact_id":"`+artID+`","offset":2000,"limit":3000}`))
+	if err != nil {
+		t.Fatalf("read_artifact failed: %v", err)
+	}
+	cm, _ := chunkRes.(map[string]any)
+	chunk, _ := cm["chunk"].(string)
+	if !strings.Contains(chunk, "runtime out of memory") {
+		t.Fatalf("expected chunked read_artifact to recover buried error, got chunk len=%d", len(chunk))
 	}
 }
 

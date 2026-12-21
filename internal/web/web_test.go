@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/opspi/opspi/lab/scenarios"
 )
 
 func TestHandlerServesEmbeddedConsole(t *testing.T) {
@@ -68,6 +70,18 @@ func TestHandlerServesEmbeddedConsole(t *testing.T) {
 	for _, marker := range requiredMarkers {
 		if !strings.Contains(body, marker) {
 			t.Errorf("embedded index.html missing expected marker %q", marker)
+		}
+	}
+
+	for _, sc := range scenarios.List() {
+		if !strings.Contains(body, `value="`+sc.Name+`"`) {
+			t.Errorf("embedded index.html chaos select missing scenario option %q", sc.Name)
+		}
+		if !strings.Contains(body, `data-preset="`+sc.Name+`"`) {
+			t.Errorf("embedded index.html preset chips missing scenario %q", sc.Name)
+		}
+		if !strings.Contains(body, sc.Name+": {") {
+			t.Errorf("embedded index.html FAULT_PRESETS missing scenario %q", sc.Name)
 		}
 	}
 
