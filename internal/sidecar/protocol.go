@@ -31,9 +31,32 @@ type Hypothesis struct {
 	TargetService string `json:"target_service"`
 }
 
+type StageMetrics struct {
+	Stage              string `json:"stage,omitempty"`
+	Branch             string `json:"branch,omitempty"`
+	Status             string `json:"status,omitempty"` // completed | failed | cancelled
+	InputTokens        int    `json:"input_tokens"`
+	OutputTokens       int    `json:"output_tokens"`
+	CacheReadTokens    int    `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens   int    `json:"cache_write_tokens,omitempty"`
+	CacheTokens        int    `json:"cache_tokens"`
+	TotalTokens        int    `json:"total_tokens"`
+	LLMTurns           int    `json:"llm_turns"`
+	ToolCalls          int    `json:"tool_calls"`
+	DurationMS         int64  `json:"duration_ms"`
+	HarnessGuardCount  int    `json:"harness_guard_count,omitempty"`
+	PhaseGateBlocks    int    `json:"phase_gate_blocks,omitempty"`
+	DoomLoopCount      int    `json:"doom_loop_count,omitempty"`
+	DoomLoopBreaks     int    `json:"doom_loop_breaks,omitempty"`
+	EvidenceRejections int    `json:"evidence_rejections,omitempty"`
+	CompactionGuards   int    `json:"compaction_guards,omitempty"`
+	TruncatedResults   int    `json:"truncated_results,omitempty"`
+}
+
 type TriageResult struct {
-	Summary    string       `json:"summary"`
-	Hypotheses []Hypothesis `json:"hypotheses"`
+	Summary    string        `json:"summary"`
+	Hypotheses []Hypothesis  `json:"hypotheses"`
+	Metrics    *StageMetrics `json:"metrics,omitempty"`
 }
 
 type EvidenceVerification struct {
@@ -53,6 +76,7 @@ type BranchFinding struct {
 	Evidence             []string              `json:"evidence,omitempty"`
 	ArtifactIDs          []string              `json:"artifact_ids,omitempty"`
 	EvidenceVerification *EvidenceVerification `json:"evidence_verification,omitempty"`
+	Metrics              *StageMetrics         `json:"metrics,omitempty"`
 	Error                string                `json:"error,omitempty"`
 }
 
@@ -80,7 +104,7 @@ type AbortParams struct {
 
 type EventPayload struct {
 	Seq     int64           `json:"seq"`
-	Type    string          `json:"type"` // phase_change | text_delta | tool_call | tool_result | harness_guard | doom_loop_triggered | evidence_verified | evidence_rejected | fork_started | fork_joined | final_report | error
+	Type    string          `json:"type"` // phase_change | text_delta | tool_call | tool_result | harness_guard | doom_loop_triggered | evidence_verified | evidence_rejected | stage_metrics | fork_started | fork_joined | final_report | error
 	Branch  string          `json:"branch"`
 	Phase   string          `json:"phase,omitempty"`
 	Delta   string          `json:"delta,omitempty"`

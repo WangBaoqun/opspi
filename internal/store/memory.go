@@ -145,6 +145,26 @@ func (m *MemoryStore) UpdateIncidentState(_ context.Context, id, status, phase s
 	return nil
 }
 
+func (m *MemoryStore) UpdateIncidentMetrics(_ context.Context, id string, totalTokens int, metricsJSON json.RawMessage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	inc, ok := m.incidents[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if totalTokens < 0 {
+		totalTokens = 0
+	}
+	inc.TotalTokens = totalTokens
+	if len(metricsJSON) > 0 {
+		inc.MetricsJSON = NormalizeMetricsJSON(metricsJSON)
+	}
+	inc.UpdatedAt = time.Now().UTC()
+	m.incidents[id] = inc
+	return nil
+}
+
 func (m *MemoryStore) AppendSessionNode(_ context.Context, node SessionNode) (SessionNode, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

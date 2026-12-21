@@ -17,6 +17,7 @@ import {
   isHarnessEnabled,
 } from "./extensions/index.mjs";
 import { getVerificationSummary } from "./extensions/evidence-verifier.mjs";
+import { createStageMetricsTracker } from "./metrics.mjs";
 
 /**
  * Official `@earendil-works/pi-coding-agent@1.10.0` runner with pluggable OpsPi Harness extensions.
@@ -124,8 +125,15 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
   };
   signal?.addEventListener("abort", onAbort, { once: true });
 
+  const metricsTracker = createStageMetricsTracker({
+    stage: stage || "full",
+    branch,
+    startMs: Date.now(),
+  });
+
   // Stream Pi AgentSession events back to Go Control Plane (Hot EventBus + Cold Session Tree).
   const unsubscribe = session.subscribe((ev) => {
+    metricsTracker.recordSessionEvent(ev);
     if (ev.type === "message_update" && ev.assistantMessageEvent?.type === "text_delta") {
       const delta = ev.assistantMessageEvent.delta || "";
       if (delta) {
@@ -134,6 +142,8 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
     }
   });
 
+  let runStatus = "completed";
+  let finalMetrics = null;
   try {
     const prompt = buildStagePrompt({ stage, alertName, service, summary, hypothesis, branchFindings });
     emitEvent(branch, "phase_change", {
@@ -144,10 +154,16 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
     await session.prompt(prompt);
 
     if (signal?.aborted) {
+      runStatus = "cancelled";
       throw new Error("aborted by Go control plane");
     }
 
-    return extractStageOutput({
+    finalMetrics = metricsTracker.finalize({
+      status: runStatus,
+      session,
+      harnessCtx,
+    });
+    const output = extractStageOutput({
       stage,
       incidentId,
       branch,
@@ -157,8 +173,24 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
       session,
       harnessEnabled,
       harnessCtx,
+      metrics: finalMetrics,
     });
+    return output;
+  } catch (err) {
+    runStatus = signal?.aborted ? "cancelled" : "failed";
+    throw err;
   } finally {
+    if (!finalMetrics) {
+      finalMetrics = metricsTracker.finalize({
+        status: runStatus,
+        session,
+        harnessCtx,
+      });
+    }
+    emitEvent(branch, "stage_metrics", {
+      phase: harnessCtx.getPhase(),
+      payload: finalMetrics,
+    });
     signal?.removeEventListener("abort", onAbort);
     unsubscribe();
     session.dispose();
@@ -707,32 +739,31 @@ function extractStageOutput({
   session,
   harnessEnabled,
   harnessCtx,
+  metrics,
 }) {
   if (stage === "triage") {
-    return (
-      captured.triage || {
-        summary: "Fallback triage output",
-        hypotheses: [
-          { branch_name: "hyp-order-db", hypothesis: "Order DB regression", target_service: "order" },
-          { branch_name: "hyp-inventory-redis", hypothesis: "Inventory Redis timeout", target_service: "inventory" },
-        ],
-      }
-    );
+    const base = captured.triage || {
+      summary: "Fallback triage output",
+      hypotheses: [
+        { branch_name: "hyp-order-db", hypothesis: "Order DB regression", target_service: "order" },
+        { branch_name: "hyp-inventory-redis", hypothesis: "Inventory Redis timeout", target_service: "inventory" },
+      ],
+    };
+    return metrics ? { ...base, metrics } : base;
   }
   const evidenceVerification = harnessEnabled ? getVerificationSummary(harnessCtx) : null;
   if (stage === "investigate_branch") {
-    return (
-      captured.branchFinding || {
-        branch_name: hypothesis?.branch_name || branch,
-        hypothesis: hypothesis?.hypothesis || "",
-        target_service: hypothesis?.target_service || "order",
-        confirmed: false,
-        confidence: 0.2,
-        summary: "Branch completed without structured finding.",
-        artifact_ids: captured.artifactIds,
-        ...(evidenceVerification ? { evidence_verification: evidenceVerification } : {}),
-      }
-    );
+    const base = captured.branchFinding || {
+      branch_name: hypothesis?.branch_name || branch,
+      hypothesis: hypothesis?.hypothesis || "",
+      target_service: hypothesis?.target_service || "order",
+      confirmed: false,
+      confidence: 0.2,
+      summary: "Branch completed without structured finding.",
+      artifact_ids: captured.artifactIds,
+      ...(evidenceVerification ? { evidence_verification: evidenceVerification } : {}),
+    };
+    return metrics ? { ...base, metrics } : base;
   }
 
   return {
@@ -743,6 +774,7 @@ function extractStageOutput({
     harness_enabled: harnessEnabled,
     guard_events_count: harnessCtx?.state?.guardEvents?.length || 0,
     ...(evidenceVerification ? { evidence_verification: evidenceVerification } : {}),
+    ...(metrics ? { metrics } : {}),
     suspected_service: captured.finalReport?.suspected_service || "order",
     root_cause: captured.finalReport?.root_cause || "unknown",
     remediation_status: captured.remediationStatus,

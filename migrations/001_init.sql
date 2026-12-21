@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     phase             VARCHAR(32) NOT NULL,   -- triage | investigate | verify | remediate
     active_node_id    UUID,
     total_tokens      INT DEFAULT 0,
+    metrics_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
     result_json       JSONB,
     error_message     TEXT NOT NULL DEFAULT '',
     created_at        TIMESTAMPTZ DEFAULT now(),

@@ -135,10 +135,18 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 			attribute.String("opspi.severity", inc.Severity),
 		),
 	)
+	startedAt := time.Now()
+	if !inc.CreatedAt.IsZero() && inc.CreatedAt.Before(startedAt) {
+		startedAt = inc.CreatedAt
+	}
+	tracker := newIncidentMetricsTracker(startedAt)
 	finalStatus := store.StatusFailed
 	totalTokens := inc.TotalTokens
 	var finalErr error
 	defer func() {
+		if snap := tracker.snapshot(time.Now()); snap.TotalTokens > totalTokens {
+			totalTokens = snap.TotalTokens
+		}
 		incSpan.SetAttributes(
 			attribute.String("opspi.status", finalStatus),
 			attribute.Int("opspi.total_tokens", totalTokens),
@@ -183,8 +191,11 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 	}
 
 	// Helper to handle streamed events and maintain per-branch parent_id chain.
-	makeEventHandler := func(branchName string, parentPtr **string) func(sidecar.EventPayload) {
+	makeEventHandler := func(branchName string, parentPtr **string, stageSlot int) func(sidecar.EventPayload) {
 		return func(ev sidecar.EventPayload) {
+			if ev.Type == "stage_metrics" && stageSlot >= 0 {
+				tracker.recordEventPayload(stageSlot, ev.Payload)
+			}
 			evBranch := ev.Branch
 			if evBranch == "" {
 				evBranch = branchName
@@ -198,8 +209,8 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 				Payload: ev.Payload,
 			})
 
-			// Cold tier: persist semantic Session Tree nodes to Store (skip fine-grained text_delta).
-			if ev.Type == "text_delta" {
+			// Cold tier: persist semantic Session Tree nodes to Store (skip fine-grained text_delta / stage_metrics).
+			if ev.Type == "text_delta" || ev.Type == "stage_metrics" {
 				return
 			}
 			nodeContent := ev.Payload
@@ -241,6 +252,8 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 			attribute.String("opspi.phase", "triage"),
 		),
 	)
+	triageStart := time.Now()
+	triageSlot := tracker.startStage("triage", "main")
 	triageRaw, err := s.sidecar.Run(triageCtx, sidecar.RunParams{
 		IncidentID: inc.ID,
 		AlertName:  inc.AlertName,
@@ -251,7 +264,11 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		Phase:      "triage",
 		Stage:      "triage",
 		Budget:     sidecar.RunBudget{MaxSteps: 4, TimeoutMS: 20000},
-	}, makeEventHandler("main", &mainLeafID))
+	}, makeEventHandler("main", &mainLeafID, triageSlot))
+	tracker.recordResultJSON(triageSlot, triageRaw)
+	tracker.finalizeStage(triageSlot, time.Since(triageStart), stageStatusFromErr(ctx, err))
+	tracker.setPhaseDuration("triage", time.Since(triageStart))
+	s.flushMetrics(inc.ID, tracker)
 	if s.handleStageFailure(ctx, inc.ID, mainLeafID, err) {
 		if ctx.Err() != nil {
 			finalStatus = store.StatusCancelled
@@ -296,14 +313,17 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		Payload: forkPayload,
 	})
 
+	investigateStart := time.Now()
 	findings := make([]sidecar.BranchFinding, len(hypotheses))
 	branchSpans := make([]trace.Span, len(hypotheses))
 	branchEnds := make([]time.Time, len(hypotheses))
 	var forkWg sync.WaitGroup
 	for i, hyp := range hypotheses {
+		branchSlot := tracker.startStage("investigate_branch", hyp.BranchName)
 		forkWg.Add(1)
-		go func(idx int, h sidecar.Hypothesis) {
+		go func(idx int, h sidecar.Hypothesis, slot int) {
 			defer forkWg.Done()
+			branchStart := time.Now()
 			branchCtx, branchCancel := context.WithTimeout(invCtx, s.branchTimeout)
 			defer branchCancel()
 
@@ -341,7 +361,9 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 				Stage:      "investigate_branch",
 				Hypothesis: &h,
 				Budget:     sidecar.RunBudget{MaxSteps: 5, TimeoutMS: int(s.branchTimeout.Milliseconds())},
-			}, makeEventHandler(h.BranchName, &branchLeaf))
+			}, makeEventHandler(h.BranchName, &branchLeaf, slot))
+			tracker.recordResultJSON(slot, raw)
+			tracker.finalizeStage(slot, time.Since(branchStart), stageStatusFromErr(branchCtx, bErr))
 
 			if bErr != nil {
 				findings[idx] = sidecar.BranchFinding{
@@ -381,9 +403,11 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 				attribute.Bool("opspi.confirmed", f.Confirmed),
 				attribute.Float64("opspi.confidence", f.Confidence),
 			)
-		}(i, hyp)
+		}(i, hyp, branchSlot)
 	}
 	forkWg.Wait()
+	tracker.setPhaseDuration("investigate", time.Since(investigateStart))
+	s.flushMetrics(inc.ID, tracker)
 
 	if ctx.Err() != nil {
 		for i, sp := range branchSpans {
@@ -440,6 +464,8 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		),
 	)
 	_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusRunning, "verify", mainLeafID, nil, "")
+	mergeStart := time.Now()
+	mergeSlot := tracker.startStage("merge", "main")
 	result, err := s.sidecar.Run(mergeCtx, sidecar.RunParams{
 		IncidentID:     inc.ID,
 		AlertName:      inc.AlertName,
@@ -451,7 +477,11 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		Stage:          "merge",
 		BranchFindings: findings,
 		Budget:         sidecar.RunBudget{MaxSteps: 5, TimeoutMS: 60000},
-	}, makeEventHandler("main", &mainLeafID))
+	}, makeEventHandler("main", &mainLeafID, mergeSlot))
+	tracker.recordResultJSON(mergeSlot, result)
+	tracker.finalizeStage(mergeSlot, time.Since(mergeStart), stageStatusFromErr(ctx, err))
+	tracker.setPhaseDuration("merge", time.Since(mergeStart))
+	s.flushMetrics(inc.ID, tracker)
 	if s.handleStageFailure(ctx, inc.ID, mainLeafID, err) {
 		if ctx.Err() != nil {
 			finalStatus = store.StatusCancelled

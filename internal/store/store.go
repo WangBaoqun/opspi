@@ -45,6 +45,7 @@ type Incident struct {
 	Phase            string          `json:"phase"`
 	ActiveNodeID     *string         `json:"active_node_id,omitempty"`
 	TotalTokens      int             `json:"total_tokens"`
+	MetricsJSON      json.RawMessage `json:"metrics,omitempty"`
 	ResultJSON       json.RawMessage `json:"result,omitempty"`
 	ErrorMessage     string          `json:"error_message,omitempty"`
 	CreatedAt        time.Time       `json:"created_at"`
@@ -111,6 +112,7 @@ type Store interface {
 	ListIncidents(ctx context.Context, tenantID string, limit int) ([]Incident, error)
 	ListActiveIncidents(ctx context.Context) ([]Incident, error)
 	UpdateIncidentState(ctx context.Context, id, status, phase string, activeNodeID *string, resultJSON json.RawMessage, errMsg string) error
+	UpdateIncidentMetrics(ctx context.Context, id string, totalTokens int, metricsJSON json.RawMessage) error
 
 	AppendSessionNode(ctx context.Context, node SessionNode) (SessionNode, error)
 	ListSessionNodes(ctx context.Context, tenantID, incidentID string) ([]SessionNode, error)

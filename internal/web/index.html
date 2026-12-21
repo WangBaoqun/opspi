@@ -728,6 +728,102 @@
     font-size: 11px;
   }
 
+  /* Metrics & Cost Panel */
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    margin-bottom: 9px;
+  }
+  .metric-kpi {
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .metric-kpi-label { font-size: 10px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .metric-kpi-val { font-family: var(--font-mono); font-size: 14px; font-weight: 700; color: var(--text-primary); }
+  .metric-kpi-sub { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .token-split {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    margin-bottom: 9px;
+  }
+  .token-split span {
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    padding: 2px 6px;
+  }
+  .stage-bar-wrap { margin-bottom: 8px; }
+  .stage-bar-track {
+    height: 8px;
+    border-radius: 999px;
+    overflow: hidden;
+    display: flex;
+    background: rgba(148, 163, 184, 0.12);
+    border: 1px solid var(--border-subtle);
+  }
+  .stage-bar-seg { height: 100%; min-width: 3px; }
+  .stage-bar-seg.triage { background: var(--cyan); }
+  .stage-bar-seg.investigate { background: var(--blue); }
+  .stage-bar-seg.merge { background: var(--emerald); }
+  .stage-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 5px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+  .stage-dot { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .stage-dot.triage { background: var(--cyan); }
+  .stage-dot.investigate { background: var(--blue); }
+  .stage-dot.merge { background: var(--emerald); }
+  .metrics-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    margin-top: 6px;
+  }
+  .metrics-table th, .metrics-table td {
+    text-align: left;
+    padding: 4px 5px;
+    border-bottom: 1px solid var(--border-subtle);
+    white-space: nowrap;
+  }
+  .metrics-table th { color: var(--text-muted); font-weight: 600; }
+  .metrics-table td.num, .metrics-table th.num { text-align: right; }
+  .inc-cost-chip {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(6, 182, 212, 0.12);
+    border: 1px solid rgba(6, 182, 212, 0.28);
+    color: #67e8f9;
+  }
+  .inc-dur-chip {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    color: #cbd5e1;
+  }
+  .ev-card.type-stage_metrics { border-left-color: var(--cyan); background: rgba(6, 182, 212, 0.04); }
+
   /* Artifact Drawer (slides up over right sidebar) */
   .artifact-drawer {
     position: absolute;
@@ -1127,6 +1223,17 @@
         </div>
       </div>
 
+      <!-- Cost & Latency Metrics -->
+      <div class="section-card">
+        <div class="section-title">
+          <span>成本与耗时指标</span>
+          <span class="badge badge-pending mono" id="metricsTotalBadge">-</span>
+        </div>
+        <div id="metricsContainer">
+          <div class="empty-state" style="padding:10px;">选择排障任务查看 Token 明细、LLM 轮次、工具调用与阶段耗时</div>
+        </div>
+      </div>
+
       <!-- Root Cause Report & Evidence Verification -->
       <div class="section-card">
         <div class="section-title">
@@ -1389,6 +1496,7 @@
     branches: new Set(),
     artifacts: new Map(), // artifact_id -> {id, bytes, tool}
     latestReport: null,
+    liveStageMetrics: [],
     sseController: null,
     sseStatus: 'idle',
     pollTimers: { incidents: null, lab: null, detail: null },
@@ -1440,6 +1548,23 @@
     if (!id) return '-';
     const s = String(id);
     return s.length > 10 ? s.slice(0, 8) : s;
+  }
+
+  function formatTokens(val) {
+    const n = Number(val) || 0;
+    if (n >= 1000000) return `${(n / 1000000).toFixed(2)}M`;
+    if (n >= 10000) return `${(n / 1000).toFixed(1)}k`;
+    return n.toLocaleString('en-US');
+  }
+
+  function formatDuration(ms) {
+    const n = Number(ms) || 0;
+    if (n <= 0) return '-';
+    if (n < 1000) return `${Math.round(n)}ms`;
+    if (n < 60000) return `${(n / 1000).toFixed(2)}s`;
+    const mins = Math.floor(n / 60000);
+    const secs = Math.round((n % 60000) / 1000);
+    return `${mins}m${secs}s`;
   }
 
   function formatBytes(bytes) {
@@ -1645,6 +1770,11 @@
       const sel = inc.id === state.selectedIncidentId ? 'selected' : '';
       const sev = String(inc.severity || 'P2').toLowerCase();
       const phaseBadge = inc.phase ? `<span class="badge badge-phase">${escapeHtml(inc.phase)}</span>` : '';
+      const incMetrics = safeJsonParse(inc.metrics);
+      const totalTok = Math.max(Number(inc.total_tokens) || 0, Number(incMetrics?.total_tokens) || 0);
+      const totalDur = Number(incMetrics?.total_duration_ms) || 0;
+      const tokChip = totalTok > 0 ? `<span class="inc-cost-chip" title="总 Token 消耗">${escapeHtml(formatTokens(totalTok))} tok</span>` : '';
+      const durChip = totalDur > 0 ? `<span class="inc-dur-chip" title="端到端耗时 (MTTR)">${escapeHtml(formatDuration(totalDur))}</span>` : '';
       return `<article class="inc-item ${sel}" data-id="${escapeHtml(inc.id)}">
         <div class="inc-top">
           <div class="inc-name" title="${escapeHtml(inc.alert_name)}">${escapeHtml(inc.alert_name || inc.alert_fingerprint)}</div>
@@ -1655,6 +1785,8 @@
           <span class="badge badge-sev-${escapeHtml(sev)}">${escapeHtml(inc.severity || 'P2')}</span>
           <span class="mono" style="color:#cbd5e1;">${escapeHtml(inc.service || '-')}</span>
           ${phaseBadge}
+          ${tokChip}
+          ${durChip}
           <span style="margin-left:auto;">${escapeHtml(relativeTime(inc.updated_at || inc.created_at))}</span>
         </div>
       </article>`;
@@ -1714,6 +1846,7 @@
       state.branches.clear();
       state.artifacts.clear();
       state.latestReport = null;
+      state.liveStageMetrics = [];
       state.treeNodes = [];
       state.approvals = [];
       state.isAutoScroll = true;
@@ -1722,6 +1855,7 @@
       renderTimeline();
       renderTree();
       renderApprovals();
+      renderMetrics();
       renderReport();
       renderArtifactsList();
     }
@@ -1766,6 +1900,7 @@
       updateActiveHeader();
       renderTree();
       renderApprovals();
+      renderMetrics();
       renderReport();
       renderIncidentList();
     } catch (err) {
@@ -2077,6 +2212,17 @@
         });
         renderArtifactsList();
       }
+      // Track live stage metrics
+      if (ev.type === 'stage_metrics' && payload) {
+        const key = `${payload.stage || ''}:${payload.branch || branch}`;
+        const existingIdx = state.liveStageMetrics.findIndex((s) => `${s.stage || ''}:${s.branch || ''}` === key);
+        if (existingIdx >= 0) {
+          state.liveStageMetrics[existingIdx] = payload;
+        } else {
+          state.liveStageMetrics.push(payload);
+        }
+        renderMetrics();
+      }
       // Track latest final_report
       if (ev.type === 'final_report' && payload) {
         state.latestReport = payload;
@@ -2277,6 +2423,31 @@
       </article>`;
     }
 
+    if (ev.type === 'stage_metrics') {
+      const stage = p?.stage || 'full';
+      const status = p?.status || 'completed';
+      const tot = Number(p?.total_tokens) || 0;
+      const inp = Number(p?.input_tokens) || 0;
+      const out = Number(p?.output_tokens) || 0;
+      const cache = Number(p?.cache_tokens) || ((Number(p?.cache_read_tokens) || 0) + (Number(p?.cache_write_tokens) || 0));
+      const turns = Number(p?.llm_turns) || 0;
+      const tools = Number(p?.tool_calls) || 0;
+      const dur = formatDuration(p?.duration_ms);
+      const guards = Number(p?.harness_guard_count) || 0;
+      return `<article class="ev-card type-stage_metrics">
+        <div class="ev-head">
+          <span class="badge badge-phase">⏱ 阶段计量</span>
+          <strong class="mono" style="color:#67e8f9;">${escapeHtml(stage)}</strong>
+          ${branchPill}
+          ${badgeHtml(status, status)}
+          <span class="ev-seq">${escapeHtml(seq)}</span>
+        </div>
+        <div class="ev-body mono" style="font-size:11px;color:#cbd5e1;">
+          tok=${escapeHtml(formatTokens(tot))} (in=${escapeHtml(formatTokens(inp))} / out=${escapeHtml(formatTokens(out))} / cache=${escapeHtml(formatTokens(cache))}) · turns=${turns} · tools=${tools} · dur=${escapeHtml(dur)}${guards > 0 ? ` · guards=${guards}` : ''}
+        </div>
+      </article>`;
+    }
+
     if (ev.type === 'harness_guard' || ev.type === 'doom_loop_triggered' || ev.type === 'evidence_rejected' || ev.type === 'evidence_verified') {
       const metaMap = {
         harness_guard: { label: '🛡 Harness 守卫拦截', badge: 'badge-violet' },
@@ -2445,6 +2616,182 @@
       showToast(`审批提交失败: ${err.message}`, 'err');
       cardEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
     }
+  }
+
+  function renderMetrics() {
+    const container = $('metricsContainer');
+    const badge = $('metricsTotalBadge');
+    const inc = state.selectedIncident;
+    if (!inc) {
+      badge.textContent = '-';
+      badge.className = 'badge badge-pending mono';
+      container.innerHTML = `<div class="empty-state" style="padding:10px;">选择排障任务查看 Token 明细、LLM 轮次、工具调用与阶段耗时</div>`;
+      return;
+    }
+
+    const persisted = safeJsonParse(inc.metrics);
+    let m = persisted && typeof persisted === 'object' ? persisted : null;
+
+    if (!m && state.liveStageMetrics.length > 0) {
+      m = {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cache_tokens: 0,
+        total_tokens: 0,
+        llm_turns: 0,
+        tool_calls: 0,
+        total_duration_ms: 0,
+        triage_duration_ms: 0,
+        investigate_duration_ms: 0,
+        merge_duration_ms: 0,
+        harness_guard_count: 0,
+        phase_gate_blocks: 0,
+        doom_loop_count: 0,
+        doom_loop_breaks: 0,
+        evidence_rejections: 0,
+        compaction_guards: 0,
+        truncated_results: 0,
+        stages: state.liveStageMetrics
+      };
+      for (const s of state.liveStageMetrics) {
+        m.input_tokens += Number(s.input_tokens) || 0;
+        m.output_tokens += Number(s.output_tokens) || 0;
+        m.cache_read_tokens += Number(s.cache_read_tokens) || 0;
+        m.cache_write_tokens += Number(s.cache_write_tokens) || 0;
+        m.cache_tokens += Number(s.cache_tokens) || 0;
+        m.total_tokens += Number(s.total_tokens) || 0;
+        m.llm_turns += Number(s.llm_turns) || 0;
+        m.tool_calls += Number(s.tool_calls) || 0;
+        m.total_duration_ms += Number(s.duration_ms) || 0;
+        m.harness_guard_count += Number(s.harness_guard_count) || 0;
+        m.phase_gate_blocks += Number(s.phase_gate_blocks) || 0;
+        m.doom_loop_count += Number(s.doom_loop_count) || 0;
+        m.doom_loop_breaks += Number(s.doom_loop_breaks) || 0;
+        m.evidence_rejections += Number(s.evidence_rejections) || 0;
+        m.compaction_guards += Number(s.compaction_guards) || 0;
+        m.truncated_results += Number(s.truncated_results) || 0;
+        if (s.stage === 'triage') m.triage_duration_ms = Math.max(m.triage_duration_ms, Number(s.duration_ms) || 0);
+        if (s.stage === 'investigate_branch') m.investigate_duration_ms = Math.max(m.investigate_duration_ms, Number(s.duration_ms) || 0);
+        if (s.stage === 'merge') m.merge_duration_ms = Math.max(m.merge_duration_ms, Number(s.duration_ms) || 0);
+      }
+    }
+
+    const totalTokens = Math.max(Number(inc.total_tokens) || 0, Number(m?.total_tokens) || 0);
+    if (!m && totalTokens === 0) {
+      badge.textContent = '无数据';
+      badge.className = 'badge badge-pending mono';
+      container.innerHTML = `<div class="empty-state" style="padding:10px;">该任务暂无计量数据（历史记录或尚未完成任一阶段）</div>`;
+      return;
+    }
+
+    const inp = Number(m?.input_tokens) || 0;
+    const out = Number(m?.output_tokens) || 0;
+    const cache = Number(m?.cache_tokens) || ((Number(m?.cache_read_tokens) || 0) + (Number(m?.cache_write_tokens) || 0));
+    const turns = Number(m?.llm_turns) || 0;
+    const tools = Number(m?.tool_calls) || 0;
+    const totalDur = Number(m?.total_duration_ms) || 0;
+    const triageDur = Number(m?.triage_duration_ms) || 0;
+    const invDur = Number(m?.investigate_duration_ms) || 0;
+    const mergeDur = Number(m?.merge_duration_ms) || 0;
+    const phaseSum = triageDur + invDur + mergeDur;
+    const guardTotal = Number(m?.harness_guard_count) || 0;
+    const stages = Array.isArray(m?.stages) ? m.stages : [];
+
+    badge.textContent = totalTokens > 0 ? `${formatTokens(totalTokens)} tok` : formatDuration(totalDur);
+    badge.className = `badge ${totalTokens > 0 ? 'badge-phase' : 'badge-pending'} mono`;
+
+    let html = `
+      <div class="metrics-grid">
+        <div class="metric-kpi">
+          <span class="metric-kpi-label">总 Token</span>
+          <span class="metric-kpi-val" style="color:#67e8f9;">${escapeHtml(formatTokens(totalTokens))}</span>
+          <span class="metric-kpi-sub">in ${escapeHtml(formatTokens(inp))} · out ${escapeHtml(formatTokens(out))}</span>
+        </div>
+        <div class="metric-kpi">
+          <span class="metric-kpi-label">总耗时 (MTTR)</span>
+          <span class="metric-kpi-val">${escapeHtml(formatDuration(totalDur))}</span>
+          <span class="metric-kpi-sub">缓存 ${escapeHtml(formatTokens(cache))}</span>
+        </div>
+        <div class="metric-kpi">
+          <span class="metric-kpi-label">LLM 轮次</span>
+          <span class="metric-kpi-val">${turns}</span>
+          <span class="metric-kpi-sub">跨 ${stages.length || 1} 阶段</span>
+        </div>
+        <div class="metric-kpi">
+          <span class="metric-kpi-label">工具调用数</span>
+          <span class="metric-kpi-val">${tools}</span>
+          <span class="metric-kpi-sub">${guardTotal > 0 ? `护栏介入 ${guardTotal} 次` : '护栏零介入'}</span>
+        </div>
+      </div>
+      <div class="token-split">
+        <span>输入: ${escapeHtml(inp.toLocaleString('en-US'))}</span>
+        <span>输出: ${escapeHtml(out.toLocaleString('en-US'))}</span>
+        <span>缓存: ${escapeHtml(cache.toLocaleString('en-US'))}</span>
+      </div>`;
+
+    if (phaseSum > 0) {
+      const tPct = Math.max(0, (triageDur / phaseSum) * 100);
+      const iPct = Math.max(0, (invDur / phaseSum) * 100);
+      const mPct = Math.max(0, (mergeDur / phaseSum) * 100);
+      html += `<div class="stage-bar-wrap">
+        <div class="kv-label" style="margin-bottom:4px;">各阶段耗时分布</div>
+        <div class="stage-bar-track">
+          ${triageDur > 0 ? `<div class="stage-bar-seg triage" style="width:${tPct.toFixed(1)}%" title="triage: ${escapeHtml(formatDuration(triageDur))}"></div>` : ''}
+          ${invDur > 0 ? `<div class="stage-bar-seg investigate" style="width:${iPct.toFixed(1)}%" title="investigate: ${escapeHtml(formatDuration(invDur))}"></div>` : ''}
+          ${mergeDur > 0 ? `<div class="stage-bar-seg merge" style="width:${mPct.toFixed(1)}%" title="merge: ${escapeHtml(formatDuration(mergeDur))}"></div>` : ''}
+        </div>
+        <div class="stage-legend">
+          <span><i class="stage-dot triage"></i>triage ${escapeHtml(formatDuration(triageDur))}</span>
+          <span><i class="stage-dot investigate"></i>investigate ${escapeHtml(formatDuration(invDur))}</span>
+          <span><i class="stage-dot merge"></i>merge ${escapeHtml(formatDuration(mergeDur))}</span>
+        </div>
+      </div>`;
+    }
+
+    if (guardTotal > 0) {
+      const parts = [];
+      if (Number(m?.phase_gate_blocks) > 0) parts.push(`phase-gate:${Number(m.phase_gate_blocks)}`);
+      if (Number(m?.doom_loop_count) > 0) parts.push(`doom-loop:${Number(m.doom_loop_count)}`);
+      if (Number(m?.evidence_rejections) > 0) parts.push(`verifier:${Number(m.evidence_rejections)}`);
+      if (Number(m?.compaction_guards) > 0) parts.push(`compact:${Number(m.compaction_guards)}`);
+      if (Number(m?.truncated_results) > 0) parts.push(`truncate:${Number(m.truncated_results)}`);
+      html += `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;">
+        <span class="badge badge-violet">🛡 拦截/纠偏 ${guardTotal}</span>
+        ${parts.map((pt) => `<span class="badge badge-pending mono">${escapeHtml(pt)}</span>`).join('')}
+      </div>`;
+    }
+
+    if (stages.length > 0) {
+      html += `<details style="margin-top:4px;">
+        <summary style="cursor:pointer;font-size:11px;color:var(--text-secondary);">展开阶段与分支明细 (${stages.length})</summary>
+        <div style="overflow-x:auto;">
+          <table class="metrics-table">
+            <thead>
+              <tr>
+                <th>阶段 / 分支</th>
+                <th>状态</th>
+                <th class="num">Token</th>
+                <th class="num">轮/工</th>
+                <th class="num">耗时</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${stages.map((s) => `<tr>
+                <td title="${escapeHtml((s.stage || '') + ' · ' + (s.branch || ''))}">${escapeHtml(s.branch || s.stage || '-')}</td>
+                <td>${escapeHtml(s.status || '-')}</td>
+                <td class="num">${escapeHtml(formatTokens(s.total_tokens))}</td>
+                <td class="num">${Number(s.llm_turns) || 0}/${Number(s.tool_calls) || 0}</td>
+                <td class="num">${escapeHtml(formatDuration(s.duration_ms))}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </details>`;
+    }
+
+    container.innerHTML = html;
   }
 
   function renderReport() {
@@ -2619,6 +2966,7 @@
       state.branches.clear();
       state.artifacts.clear();
       state.latestReport = null;
+      state.liveStageMetrics = [];
       state.treeNodes = [];
       state.approvals = [];
       closeArtifactDrawer();
@@ -2628,6 +2976,7 @@
       renderTimeline();
       renderTree();
       renderApprovals();
+      renderMetrics();
       renderReport();
       renderArtifactsList();
       showToast(`已切换租户: ${next}`, 'info', 2500);
