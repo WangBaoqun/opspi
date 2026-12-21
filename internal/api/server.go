@@ -126,6 +126,8 @@ type createIncidentReq struct {
 	Service          string `json:"service"`
 	Severity         string `json:"severity"`
 	Summary          string `json:"summary"`
+	ForkJoin         *bool  `json:"fork_join,omitempty"`
+	HarnessEnabled   *bool  `json:"harness_enabled,omitempty"`
 }
 
 func (s *Server) handleCreateIncident(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +144,12 @@ func (s *Server) handleCreateIncident(w http.ResponseWriter, r *http.Request) {
 		attribute.String("opspi.service", req.Service),
 		attribute.String("opspi.alert_name", req.AlertName),
 	)
+	if req.ForkJoin != nil {
+		span.SetAttributes(attribute.Bool("opspi.fork_join_override", *req.ForkJoin))
+	}
+	if req.HarnessEnabled != nil {
+		span.SetAttributes(attribute.Bool("opspi.harness_enabled_override", *req.HarnessEnabled))
+	}
 	inc, reused, err := s.scheduler.Submit(r.Context(), scheduler.SubmitRequest{
 		TenantID:         tenantID,
 		AlertFingerprint: req.AlertFingerprint,
@@ -149,6 +157,8 @@ func (s *Server) handleCreateIncident(w http.ResponseWriter, r *http.Request) {
 		Service:          req.Service,
 		Severity:         req.Severity,
 		Summary:          req.Summary,
+		ForkJoin:         req.ForkJoin,
+		HarnessEnabled:   req.HarnessEnabled,
 	})
 	if err != nil {
 		telemetry.RecordError(span, err)

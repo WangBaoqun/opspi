@@ -652,9 +652,9 @@ function buildScriptedFauxProvider({
     return faux;
   }
 
-  // Merge / single-pass stage: inspect joined findings, attempt k8s_rollback (approval gate), submit report.
+  // Merge stage: inspect joined findings, attempt k8s_rollback (approval gate), submit report.
   const confirmed = (branchFindings || []).find((f) => f.confirmed) || branchFindings?.[0];
-  const suspected = confirmed?.target_service || "order";
+  const suspected = stage === "merge" ? confirmed?.target_service || "order" : service || "gateway";
   if (stage === "merge" && scenario === "fabricated-report") {
     faux.setResponses([
       fauxAssistantMessage([
@@ -679,6 +679,28 @@ function buildScriptedFauxProvider({
           }),
         ]),
       fauxAssistantMessage("Root-cause report verified after retry and submitted."),
+    ]);
+    return faux;
+  }
+
+  // Single-branch baseline / unstaged mode: gather metrics + logs serially on entry service before reporting.
+  if (!stage || stage === "single") {
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("query_metrics", { service: suspected })]),
+      fauxAssistantMessage([fauxToolCall("query_logs", { service: suspected })]),
+      fauxAssistantMessage([
+        fauxToolCall("k8s_rollback", { deployment: suspected, revision: 12 }),
+      ]),
+      () =>
+        fauxAssistantMessage([
+          fauxToolCall("submit_root_cause_report", {
+            root_cause: `Single-branch baseline inspection on ${suspected} for ${alertName}.`,
+            suspected_service: suspected,
+            conclusion: `Pi SDK (single) completed serial triage on ${suspected}; remediation=${captured.remediationStatus}.`,
+            cited_evidence: [`${suspected}_logs`],
+          }),
+        ]),
+      fauxAssistantMessage("Single-branch root-cause report submitted via official Pi AgentSession."),
     ]);
     return faux;
   }
@@ -775,7 +797,7 @@ function extractStageOutput({
     guard_events_count: harnessCtx?.state?.guardEvents?.length || 0,
     ...(evidenceVerification ? { evidence_verification: evidenceVerification } : {}),
     ...(metrics ? { metrics } : {}),
-    suspected_service: captured.finalReport?.suspected_service || "order",
+    suspected_service: captured.finalReport?.suspected_service || (stage === "merge" ? "order" : branch === "main" ? "gateway" : "order"),
     root_cause: captured.finalReport?.root_cause || "unknown",
     remediation_status: captured.remediationStatus,
     remediation_detail: captured.remediationDetail,
