@@ -97,6 +97,25 @@ func (m *MemoryStore) ListIncidents(_ context.Context, tenantID string, limit in
 	return out, nil
 }
 
+func (m *MemoryStore) ListActiveIncidents(_ context.Context) ([]Incident, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	out := make([]Incident, 0)
+	for _, inc := range m.incidents {
+		if IsActiveIncidentStatus(inc.Status) {
+			out = append(out, inc)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 func (m *MemoryStore) UpdateIncidentState(_ context.Context, id, status, phase string, activeNodeID *string, resultJSON json.RawMessage, errMsg string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -211,6 +230,25 @@ func (m *MemoryStore) ListApprovalsByIncident(_ context.Context, tenantID, incid
 			out = append(out, a)
 		}
 	}
+	return out, nil
+}
+
+func (m *MemoryStore) ListPendingApprovals(_ context.Context) ([]ToolApproval, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	out := make([]ToolApproval, 0)
+	for _, a := range m.approvals {
+		if a.Status == ApprovalPending {
+			out = append(out, a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 

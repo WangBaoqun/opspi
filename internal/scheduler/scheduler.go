@@ -87,11 +87,18 @@ func (s *Scheduler) Submit(ctx context.Context, req SubmitRequest) (store.Incide
 		return inc, true, nil
 	}
 
+	if !s.launchIncident(inc, nil, 0) {
+		_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusFailed, "", nil, nil, ErrCapacityExceeded.Error())
+		return store.Incident{}, false, ErrCapacityExceeded
+	}
+	return inc, false, nil
+}
+
+func (s *Scheduler) launchIncident(inc store.Incident, initialLeafID *string, startSeq int64) bool {
 	select {
 	case s.sem <- struct{}{}:
 	default:
-		_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusFailed, "", nil, nil, ErrCapacityExceeded.Error())
-		return store.Incident{}, false, ErrCapacityExceeded
+		return false
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -109,37 +116,39 @@ func (s *Scheduler) Submit(ctx context.Context, req SubmitRequest) (store.Incide
 			s.mu.Unlock()
 			cancel()
 		}()
-		s.runIncident(runCtx, inc)
+		s.runIncidentFrom(runCtx, inc, initialLeafID, startSeq)
 	}()
-
-	return inc, false, nil
+	return true
 }
 
-func (s *Scheduler) runIncident(ctx context.Context, inc store.Incident) {
+func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, initialLeafID *string, startSeq int64) {
 	_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusRunning, "triage", nil, nil, "")
 
 	var seqCounter atomic.Int64
+	seqCounter.Store(startSeq)
 
-	// 1. Persist root alert node in Session Tree (parent_id = nil).
-	rootContent, _ := json.Marshal(map[string]string{
-		"alert_name": inc.AlertName,
-		"service":    inc.Service,
-		"severity":   inc.Severity,
-		"summary":    inc.Summary,
-	})
-	var mainLeafID *string
-	if rootNode, err := s.store.AppendSessionNode(context.Background(), store.SessionNode{
-		IncidentID:     inc.ID,
-		BranchName:     "main",
-		BranchStatus:   "active",
-		Role:           "user",
-		ContentJSON:    rootContent,
-		PinnedEvidence: true,
-		SeqNo:          0,
-	}); err == nil {
-		id := rootNode.ID
-		mainLeafID = &id
-		_ = s.store.UpdateIncidentState(context.Background(), inc.ID, "", "triage", mainLeafID, nil, "")
+	// 1. Persist root alert node in Session Tree (parent_id = nil) unless resuming from an existing branch leaf.
+	mainLeafID := initialLeafID
+	if mainLeafID == nil {
+		rootContent, _ := json.Marshal(map[string]string{
+			"alert_name": inc.AlertName,
+			"service":    inc.Service,
+			"severity":   inc.Severity,
+			"summary":    inc.Summary,
+		})
+		if rootNode, err := s.store.AppendSessionNode(context.Background(), store.SessionNode{
+			IncidentID:     inc.ID,
+			BranchName:     "main",
+			BranchStatus:   "active",
+			Role:           "user",
+			ContentJSON:    rootContent,
+			PinnedEvidence: true,
+			SeqNo:          0,
+		}); err == nil {
+			id := rootNode.ID
+			mainLeafID = &id
+			_ = s.store.UpdateIncidentState(context.Background(), inc.ID, "", "triage", mainLeafID, nil, "")
+		}
 	}
 
 	// Helper to handle streamed events and maintain per-branch parent_id chain.

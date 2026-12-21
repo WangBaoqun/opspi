@@ -109,6 +109,7 @@ type Store interface {
 	CreateOrReuseActiveIncident(ctx context.Context, inc Incident) (Incident, bool, error)
 	GetIncident(ctx context.Context, tenantID, id string) (Incident, error)
 	ListIncidents(ctx context.Context, tenantID string, limit int) ([]Incident, error)
+	ListActiveIncidents(ctx context.Context) ([]Incident, error)
 	UpdateIncidentState(ctx context.Context, id, status, phase string, activeNodeID *string, resultJSON json.RawMessage, errMsg string) error
 
 	AppendSessionNode(ctx context.Context, node SessionNode) (SessionNode, error)
@@ -118,6 +119,7 @@ type Store interface {
 	CreateApproval(ctx context.Context, a ToolApproval) (ToolApproval, error)
 	GetApproval(ctx context.Context, tenantID, id string) (ToolApproval, error)
 	ListApprovalsByIncident(ctx context.Context, tenantID, incidentID string) ([]ToolApproval, error)
+	ListPendingApprovals(ctx context.Context) ([]ToolApproval, error)
 	DecideApproval(ctx context.Context, tenantID, id, status, reviewer, reason string) (ToolApproval, error)
 	CancelPendingApprovals(ctx context.Context, incidentID, reason string) ([]ToolApproval, error)
 
