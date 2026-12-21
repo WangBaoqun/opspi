@@ -14,6 +14,9 @@ import (
 
 	"github.com/opspi/opspi/internal/eventbus"
 	"github.com/opspi/opspi/internal/store"
+	"github.com/opspi/opspi/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -90,9 +93,29 @@ func RedactSecrets(input string) string {
 }
 
 func (g *Gateway) Execute(ctx context.Context, incidentID, toolCallID, toolName, risk string, args json.RawMessage) (any, error) {
+	effectiveRisk := risk
+	if effectiveRisk == "write_high_risk" || isWriteTool(toolName) {
+		effectiveRisk = "write_high_risk"
+	} else if effectiveRisk == "" {
+		effectiveRisk = "read_only"
+	}
+
+	ctx, span := telemetry.Tracer().Start(ctx, "gateway.tool_call",
+		trace.WithAttributes(
+			attribute.String("opspi.incident_id", incidentID),
+			attribute.String("opspi.tool_call_id", toolCallID),
+			attribute.String("opspi.tool_name", toolName),
+			attribute.String("opspi.risk_level", effectiveRisk),
+			attribute.Bool("opspi.offloaded", false),
+		),
+	)
+	defer span.End()
+
 	// 1. Risk gate & human-in-the-loop approval state machine.
-	if risk == "write_high_risk" || isWriteTool(toolName) {
-		return g.handleHighRiskTool(ctx, incidentID, toolCallID, toolName, args)
+	if effectiveRisk == "write_high_risk" {
+		res, err := g.handleHighRiskTool(ctx, incidentID, toolCallID, toolName, args)
+		telemetry.RecordError(span, err)
+		return res, err
 	}
 
 	// 2. Concurrency backpressure (similar to Lexora's maxPendingToolCalls).
@@ -100,6 +123,8 @@ func (g *Gateway) Execute(ctx context.Context, incidentID, toolCallID, toolName,
 	case g.sem <- struct{}{}:
 		defer func() { <-g.sem }()
 	default:
+		span.SetAttributes(attribute.Bool("opspi.backpressured", true))
+		telemetry.RecordError(span, ErrBackpressure)
 		return nil, ErrBackpressure
 	}
 
@@ -118,11 +143,16 @@ func (g *Gateway) Execute(ctx context.Context, incidentID, toolCallID, toolName,
 	case "git_recent_commits":
 		res, err = g.gitRecentCommits(ctx)
 	case "read_artifact":
-		return g.readArtifact(ctx, incidentID, args)
+		res, err = g.readArtifact(ctx, incidentID, args)
+		telemetry.RecordError(span, err)
+		return res, err
 	default:
-		return nil, fmt.Errorf("unknown tool: %s", toolName)
+		err = fmt.Errorf("unknown tool: %s", toolName)
+		telemetry.RecordError(span, err)
+		return nil, err
 	}
 	if err != nil {
+		telemetry.RecordError(span, err)
 		return nil, err
 	}
 
@@ -160,6 +190,17 @@ func (g *Gateway) offloadPayload(ctx context.Context, incidentID, toolCallID, to
 		return map[string]any{"truncated": true, "preview": redacted[:previewLen]}, nil
 	}
 
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(
+		attribute.Bool("opspi.offloaded", true),
+		attribute.String("opspi.artifact_id", saved.ID),
+		attribute.Int("opspi.artifact_bytes", saved.ByteSize),
+	)
+	span.AddEvent("artifact.offloaded", trace.WithAttributes(
+		attribute.String("opspi.artifact_id", saved.ID),
+		attribute.Int("opspi.artifact_bytes", saved.ByteSize),
+	))
+
 	return map[string]any{
 		"offloaded":          true,
 		"artifact_id":        saved.ID,
@@ -194,6 +235,7 @@ func (g *Gateway) readArtifact(ctx context.Context, incidentID string, args json
 	if err != nil {
 		return nil, err
 	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String("opspi.artifact_id", a.ID))
 	total := len(a.RawContent)
 	if p.Offset > total {
 		p.Offset = total
@@ -241,8 +283,10 @@ func extractAnomalyHighlights(raw string, maxLines int) []string {
 }
 
 func (g *Gateway) handleHighRiskTool(ctx context.Context, incidentID, toolCallID, toolName string, args json.RawMessage) (any, error) {
+	toolSpan := trace.SpanFromContext(ctx)
 	// If no approval backend is configured (e.g. Week 1 lightweight unit test), block immediately.
 	if g.store == nil || g.bus == nil {
+		toolSpan.AddEvent("approval.blocked_no_backend")
 		return map[string]any{
 			"status":  "waiting_approval",
 			"message": fmt.Sprintf("Tool %q is marked write_high_risk and blocked pending human approval.", toolName),
@@ -253,6 +297,7 @@ func (g *Gateway) handleHighRiskTool(ctx context.Context, incidentID, toolCallID
 	if err != nil {
 		return nil, fmt.Errorf("load incident for approval: %w", err)
 	}
+	toolSpan.SetAttributes(attribute.String("opspi.tenant_id", inc.TenantID))
 
 	approval, err := g.store.CreateApproval(ctx, store.ToolApproval{
 		IncidentID: incidentID,
@@ -276,15 +321,42 @@ func (g *Gateway) handleHighRiskTool(ctx context.Context, incidentID, toolCallID
 		Payload: payload,
 	})
 
+	_, approvalSpan := telemetry.Tracer().Start(ctx, "hitl.approval_wait",
+		trace.WithAttributes(
+			attribute.String("opspi.incident_id", incidentID),
+			attribute.String("opspi.tenant_id", inc.TenantID),
+			attribute.String("opspi.approval_id", approval.ID),
+			attribute.String("opspi.tool_call_id", toolCallID),
+			attribute.String("opspi.tool_name", toolName),
+			attribute.String("opspi.risk_level", "write_high_risk"),
+		),
+	)
+	approvalSpan.AddEvent("approval.requested", trace.WithAttributes(
+		attribute.String("opspi.approval_id", approval.ID),
+		attribute.String("opspi.tool_name", toolName),
+	))
+
 	waitCtx, cancel := context.WithTimeout(ctx, g.approvalTimeout)
 	defer cancel()
 
 	decision, err := g.bus.WaitDecision(waitCtx, approval.ID)
 	if err != nil {
 		if ctx.Err() != nil {
+			approvalSpan.SetAttributes(attribute.String("opspi.approval_status", store.ApprovalCancelled))
+			approvalSpan.AddEvent("approval.cancelled", trace.WithAttributes(
+				attribute.String("opspi.reason", "incident cancelled"),
+			))
+			telemetry.RecordError(approvalSpan, ctx.Err())
+			approvalSpan.End()
 			_, _ = g.store.DecideApproval(context.Background(), "", approval.ID, store.ApprovalCancelled, "system", "incident cancelled")
 			return nil, ctx.Err()
 		}
+		approvalSpan.SetAttributes(attribute.String("opspi.approval_status", store.ApprovalExpired))
+		approvalSpan.AddEvent("approval.expired", trace.WithAttributes(
+			attribute.String("opspi.reason", "approval timeout"),
+		))
+		telemetry.RecordError(approvalSpan, ErrApprovalExpired)
+		approvalSpan.End()
 		_, _ = g.store.DecideApproval(context.Background(), "", approval.ID, store.ApprovalExpired, "system", "approval timeout")
 		_ = g.store.UpdateIncidentState(context.Background(), incidentID, store.StatusRunning, "", nil, nil, "")
 		return map[string]any{
@@ -296,9 +368,21 @@ func (g *Gateway) handleHighRiskTool(ctx context.Context, incidentID, toolCallID
 
 	switch decision.Status {
 	case store.ApprovalCancelled:
+		approvalSpan.SetAttributes(attribute.String("opspi.approval_status", store.ApprovalCancelled))
+		approvalSpan.AddEvent("approval.cancelled", trace.WithAttributes(
+			attribute.String("opspi.reason", decision.Reason),
+		))
+		telemetry.RecordError(approvalSpan, context.Canceled)
+		approvalSpan.End()
 		return nil, context.Canceled
 
 	case store.ApprovalRejected:
+		approvalSpan.SetAttributes(attribute.String("opspi.approval_status", store.ApprovalRejected))
+		approvalSpan.AddEvent("approval.rejected", trace.WithAttributes(
+			attribute.String("opspi.reviewer", decision.Reviewer),
+			attribute.String("opspi.reason", decision.Reason),
+		))
+		approvalSpan.End()
 		_ = g.store.UpdateIncidentState(ctx, incidentID, store.StatusRunning, "", nil, nil, "")
 		return map[string]any{
 			"status":      "rejected_by_human",
@@ -309,11 +393,20 @@ func (g *Gateway) handleHighRiskTool(ctx context.Context, incidentID, toolCallID
 		}, nil
 
 	case store.ApprovalApproved:
+		approvalSpan.SetAttributes(attribute.String("opspi.approval_status", store.ApprovalApproved))
+		approvalSpan.AddEvent("approval.approved", trace.WithAttributes(
+			attribute.String("opspi.reviewer", decision.Reviewer),
+			attribute.String("opspi.reason", decision.Reason),
+		))
+		approvalSpan.End()
 		_ = g.store.UpdateIncidentState(ctx, incidentID, store.StatusRunning, "", nil, nil, "")
 		return g.executeApprovedWriteTool(ctx, approval.ID, toolName, args)
 
 	default:
-		return nil, fmt.Errorf("unexpected approval status: %s", decision.Status)
+		unexpectedErr := fmt.Errorf("unexpected approval status: %s", decision.Status)
+		telemetry.RecordError(approvalSpan, unexpectedErr)
+		approvalSpan.End()
+		return nil, unexpectedErr
 	}
 }
 
