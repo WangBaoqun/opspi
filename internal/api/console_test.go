@@ -17,6 +17,7 @@ import (
 	"github.com/opspi/opspi/internal/scheduler"
 	"github.com/opspi/opspi/internal/store"
 	"github.com/opspi/opspi/internal/web"
+	"github.com/opspi/opspi/lab/scenarios"
 )
 
 func newClosedLocalURL(t *testing.T) string {
@@ -307,6 +308,23 @@ func TestLabStatusAndFaultAgainstMockLab(t *testing.T) {
 		t.Fatalf("unexpected inventory status: %+v", status.Services[2])
 	}
 
+	// 1b. GET /api/v1/lab/scenarios lists all scenarios.
+	scResp := doJSON(t, http.MethodGet, srv.URL+"/api/v1/lab/scenarios", "team-a", nil)
+	defer scResp.Body.Close()
+	if scResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on lab scenarios, got %d", scResp.StatusCode)
+	}
+	var scPayload struct {
+		Count     int                  `json:"count"`
+		Scenarios []scenarios.Scenario `json:"scenarios"`
+	}
+	if err := json.NewDecoder(scResp.Body).Decode(&scPayload); err != nil {
+		t.Fatalf("decode lab scenarios: %v", err)
+	}
+	if scPayload.Count != len(scenarios.List()) || len(scPayload.Scenarios) != len(scenarios.List()) {
+		t.Fatalf("expected %d scenarios, got count=%d len=%d", len(scenarios.List()), scPayload.Count, len(scPayload.Scenarios))
+	}
+
 	// 2. Unknown fault returns 400.
 	badResp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/lab/fault", "team-a", map[string]any{"fault": "meteor_strike"})
 	badResp.Body.Close()
@@ -314,64 +332,56 @@ func TestLabStatusAndFaultAgainstMockLab(t *testing.T) {
 		t.Fatalf("expected 400 for unknown fault, got %d", badResp.StatusCode)
 	}
 
-	// 3. Inject fault mapping + trigger_checkout with redaction & truncation.
-	cases := []struct {
-		fault  string
-		target string
-	}{
-		{"slow_sql", "order"},
-		{"code_500", "order"},
-		{"conn_pool", "order"},
-		{"redis_timeout", "inventory"},
-		{"bad_config", "gateway"},
-		{"reset", "all"},
-	}
-	for _, tc := range cases {
+	// 3. Inject all catalog scenarios + reset, verifying reset-before-inject and target mapping.
+	allScenarios := scenarios.List()
+	for _, sc := range allScenarios {
 		mu.Lock()
 		recorded = nil
 		mu.Unlock()
 
 		fResp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/lab/fault", "team-a", map[string]any{
-			"fault":            tc.fault,
-			"trigger_checkout": tc.fault == "slow_sql" || tc.fault == "reset",
+			"fault":            sc.Name,
+			"trigger_checkout": sc.Name == "slow_sql",
 		})
 		var res struct {
-			OK                bool   `json:"ok"`
-			LabReachable      bool   `json:"lab_reachable"`
-			Fault             string `json:"fault"`
-			TargetService     string `json:"target_service"`
-			CheckoutTriggered bool   `json:"checkout_triggered"`
-			CheckoutStatus    int    `json:"checkout_status"`
-			CheckoutLatencyMs int64  `json:"checkout_latency_ms"`
-			CheckoutBody      string `json:"checkout_body"`
-			Error             string `json:"error"`
+			OK                bool     `json:"ok"`
+			LabReachable      bool     `json:"lab_reachable"`
+			Fault             string   `json:"fault"`
+			TargetService     string   `json:"target_service"`
+			TargetServices    []string `json:"target_services"`
+			CheckoutTriggered bool     `json:"checkout_triggered"`
+			CheckoutStatus    int      `json:"checkout_status"`
+			CheckoutLatencyMs int64    `json:"checkout_latency_ms"`
+			CheckoutBody      string   `json:"checkout_body"`
+			Error             string   `json:"error"`
 		}
 		err := json.NewDecoder(fResp.Body).Decode(&res)
 		fResp.Body.Close()
 		if err != nil {
-			t.Fatalf("decode fault %s: %v", tc.fault, err)
+			t.Fatalf("decode fault %s: %v", sc.Name, err)
 		}
-		if fResp.StatusCode != http.StatusOK || !res.OK || !res.LabReachable || res.TargetService != tc.target {
-			t.Fatalf("fault %s unexpected response (http=%d): %+v", tc.fault, fResp.StatusCode, res)
+		if fResp.StatusCode != http.StatusOK || !res.OK || !res.LabReachable || res.TargetService != sc.TargetString() {
+			t.Fatalf("fault %s unexpected response (http=%d): %+v", sc.Name, fResp.StatusCode, res)
+		}
+		if len(res.TargetServices) != len(sc.Targets) {
+			t.Fatalf("fault %s target_services=%v, want %v", sc.Name, res.TargetServices, sc.Targets)
 		}
 
 		mu.Lock()
 		got := append([]string(nil), recorded...)
 		mu.Unlock()
-		if tc.fault == "reset" {
-			if len(got) != 3 {
-				t.Fatalf("reset expected 3 targets, got %v", got)
-			}
-		} else {
-			want := tc.target + ":" + tc.fault
-			if len(got) != 1 || got[0] != want {
-				t.Fatalf("fault %s expected [%s], got %v", tc.fault, want, got)
-			}
+		// Expect 3 resets first, followed by exact scenario targets.
+		want := []string{"gateway:reset", "order:reset", "inventory:reset"}
+		for _, tgt := range sc.Targets {
+			want = append(want, tgt+":"+sc.Name)
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("fault %s calls=%v, want %v", sc.Name, got, want)
 		}
 
-		if tc.fault == "slow_sql" || tc.fault == "reset" {
+		if sc.Name == "slow_sql" {
 			if !res.CheckoutTriggered || res.CheckoutStatus != http.StatusGatewayTimeout {
-				t.Fatalf("expected checkout triggered with 504 on %s, got %+v", tc.fault, res)
+				t.Fatalf("expected checkout triggered with 504 on %s, got %+v", sc.Name, res)
 			}
 			if strings.Contains(res.CheckoutBody, "sk-super-secret-123") || !strings.Contains(res.CheckoutBody, "[REDACTED]") {
 				t.Fatalf("expected checkout body to be redacted, got %q", res.CheckoutBody)
@@ -380,6 +390,36 @@ func TestLabStatusAndFaultAgainstMockLab(t *testing.T) {
 				t.Fatalf("expected checkout body truncated, got len=%d", len(res.CheckoutBody))
 			}
 		}
+	}
+
+	// 4. Reset hits all 3 services once.
+	mu.Lock()
+	recorded = nil
+	mu.Unlock()
+	rResp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/lab/fault", "team-a", map[string]any{
+		"fault":            "reset",
+		"trigger_checkout": true,
+	})
+	var rRes struct {
+		OK                bool   `json:"ok"`
+		TargetService     string `json:"target_service"`
+		CheckoutTriggered bool   `json:"checkout_triggered"`
+		CheckoutStatus    int    `json:"checkout_status"`
+		CheckoutBody      string `json:"checkout_body"`
+	}
+	err := json.NewDecoder(rResp.Body).Decode(&rRes)
+	rResp.Body.Close()
+	if err != nil || rResp.StatusCode != http.StatusOK || !rRes.OK || rRes.TargetService != "all" {
+		t.Fatalf("unexpected reset response: err=%v http=%d body=%+v", err, rResp.StatusCode, rRes)
+	}
+	mu.Lock()
+	gotReset := append([]string(nil), recorded...)
+	mu.Unlock()
+	if len(gotReset) != 3 {
+		t.Fatalf("reset expected 3 targets, got %v", gotReset)
+	}
+	if !rRes.CheckoutTriggered || rRes.CheckoutStatus != http.StatusGatewayTimeout || !strings.Contains(rRes.CheckoutBody, "[REDACTED]") {
+		t.Fatalf("unexpected reset checkout result: %+v", rRes)
 	}
 }
 

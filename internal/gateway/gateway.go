@@ -116,7 +116,7 @@ func (g *Gateway) Execute(ctx context.Context, incidentID, toolCallID, toolName,
 	case "check_service_health":
 		res, err = g.fetchLabEndpoint(ctx, "/healthz", args)
 	case "git_recent_commits":
-		res, err = g.gitRecentCommits(ctx)
+		res, err = g.gitRecentCommits(ctx, args)
 	case "read_artifact":
 		return g.readArtifact(ctx, incidentID, args)
 	default:
@@ -428,9 +428,17 @@ type DeployEntry struct {
 	Message    string `json:"message"`
 }
 
-func (g *Gateway) gitRecentCommits(_ context.Context) (any, error) {
+func (g *Gateway) gitRecentCommits(_ context.Context, args json.RawMessage) (any, error) {
+	var parsed struct {
+		Service string `json:"service"`
+	}
+	if len(args) > 0 {
+		_ = json.Unmarshal(args, &parsed)
+	}
+	svcFilter := strings.TrimSpace(strings.ToLower(parsed.Service))
+
 	now := time.Now().UTC()
-	deploys := []DeployEntry{
+	coreDeploys := []DeployEntry{
 		{
 			Commit:     "f8c2a19",
 			Service:    "gateway",
@@ -497,9 +505,118 @@ func (g *Gateway) gitRecentCommits(_ context.Context) (any, error) {
 		},
 	}
 
+	if svcFilter == "" {
+		return map[string]any{
+			"available":      true,
+			"source":         "lab_deploy_history",
+			"recent_deploys": coreDeploys,
+		}, nil
+	}
+
+	extraByService := map[string][]DeployEntry{
+		"gateway": {
+			{
+				Commit:     "c5e81d3",
+				Service:    "gateway",
+				Revision:   15,
+				Author:     "eng-jwang",
+				DeployedAt: now.Add(-3 * time.Hour).Format(time.RFC3339),
+				Message:    "feat(gateway): add consul dynamic route override watcher for checkout",
+			},
+			{
+				Commit:     "8b2f4a1",
+				Service:    "gateway",
+				Revision:   14,
+				Author:     "eng-mchen",
+				DeployedAt: now.Add(-5 * time.Hour).Format(time.RFC3339),
+				Message:    "perf(gateway): enable gzip level 9 compression on checkout responses",
+			},
+			{
+				Commit:     "2e9a7c6",
+				Service:    "gateway",
+				Revision:   13,
+				Author:     "eng-srao",
+				DeployedAt: now.Add(-9 * time.Hour).Format(time.RFC3339),
+				Message:    "chore(gateway): update coredns resolver ndots and retry settings",
+			},
+		},
+		"order": {
+			{
+				Commit:     "d4f19b0",
+				Service:    "order",
+				Revision:   10,
+				Author:     "eng-ylin",
+				DeployedAt: now.Add(-3 * time.Hour).Format(time.RFC3339),
+				Message:    "feat(order): add invoice pdf exporter batch hook on checkout completion",
+			},
+			{
+				Commit:     "5a6c8e2",
+				Service:    "order",
+				Revision:   9,
+				Author:     "eng-kpatel",
+				DeployedAt: now.Add(-6 * time.Hour).Format(time.RFC3339),
+				Message:    "chore(order): enable 3x synchronous retry loop for inventory RPC",
+			},
+			{
+				Commit:     "1f7d3a9",
+				Service:    "order",
+				Revision:   8,
+				Author:     "eng-ylin",
+				DeployedAt: now.Add(-10 * time.Hour).Format(time.RFC3339),
+				Message:    "feat(order): wrap pricing discount_ratio calculation in float64 helper",
+			},
+		},
+		"inventory": {
+			{
+				Commit:     "e7c42f1",
+				Service:    "inventory",
+				Revision:   7,
+				Author:     "eng-kpatel",
+				DeployedAt: now.Add(-3 * time.Hour).Format(time.RFC3339),
+				Message:    "refactor(inventory): reorder reserve_batch transaction lock acquisition",
+			},
+			{
+				Commit:     "0a8b5d3",
+				Service:    "inventory",
+				Revision:   6,
+				Author:     "eng-srao",
+				DeployedAt: now.Add(-5 * time.Hour).Format(time.RFC3339),
+				Message:    "chore(inventory): migrate stock cache to redis sentinel read replica topology",
+			},
+			{
+				Commit:     "6c3e9a4",
+				Service:    "inventory",
+				Revision:   5,
+				Author:     "eng-mchen",
+				DeployedAt: now.Add(-8 * time.Hour).Format(time.RFC3339),
+				Message:    "perf(inventory): switch stock_ledger reserve check to full batch scan",
+			},
+			{
+				Commit:     "4d2a1b7",
+				Service:    "inventory",
+				Revision:   4,
+				Author:     "eng-kpatel",
+				DeployedAt: now.Add(-12 * time.Hour).Format(time.RFC3339),
+				Message:    "feat(inventory): enable audit sink synchronous flush before stock ack",
+			},
+		},
+	}
+
+	var filtered []DeployEntry
+	for _, d := range coreDeploys {
+		if d.Service == svcFilter {
+			filtered = append(filtered, d)
+		}
+	}
+	filtered = append(filtered, extraByService[svcFilter]...)
+	if filtered == nil {
+		filtered = []DeployEntry{}
+	}
+
 	return map[string]any{
 		"available":      true,
 		"source":         "lab_deploy_history",
-		"recent_deploys": deploys,
+		"service":        svcFilter,
+		"recent_deploys": filtered,
 	}, nil
 }

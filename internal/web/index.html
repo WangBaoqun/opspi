@@ -912,12 +912,43 @@
 
   <div class="chaos-bar">
     <select class="select" id="chaosFaultSelect" aria-label="选择注入故障">
-      <option value="slow_sql">slow_sql (Order 慢 SQL)</option>
-      <option value="code_500">code_500 (Order 500 崩溃)</option>
-      <option value="conn_pool">conn_pool (Order 连接池耗尽)</option>
-      <option value="redis_timeout">redis_timeout (Inventory Redis 超时)</option>
-      <option value="bad_config">bad_config (Gateway 错误配置)</option>
-      <option value="reset">reset (恢复全部服务)</option>
+      <optgroup label="基础单点故障 (5)">
+        <option value="slow_sql">slow_sql (Order 慢 SQL)</option>
+        <option value="code_500">code_500 (Order 500 崩溃)</option>
+        <option value="conn_pool">conn_pool (Order 连接池耗尽)</option>
+        <option value="redis_timeout">redis_timeout (Inventory Redis 超时)</option>
+        <option value="bad_config">bad_config (Gateway 错误配置)</option>
+      </optgroup>
+      <optgroup label="多跳级联故障 (3)">
+        <option value="cascade_retry_storm">cascade_retry_storm (重试风暴与熔断)</option>
+        <option value="cascade_pool_saturation">cascade_pool_saturation (下游慢拖垮连接池)</option>
+        <option value="cascade_tls_expiry">cascade_tls_expiry (跨跳 mTLS 证书过期)</option>
+      </optgroup>
+      <optgroup label="大噪音日志 · Artifact 卸载 (3)">
+        <option value="noisy_log_oom">noisy_log_oom (Order OOM 噪音日志)</option>
+        <option value="noisy_log_deadlock">noisy_log_deadlock (Inventory 死锁噪音)</option>
+        <option value="noisy_log_dns_flap">noisy_log_dns_flap (Gateway DNS 噪音)</option>
+      </optgroup>
+      <optgroup label="假凶手发布干扰 (3)">
+        <option value="red_herring_deploy">red_herring_deploy (Redis 只读副本)</option>
+        <option value="red_herring_hotkey">red_herring_hotkey (缓存热点 Key)</option>
+        <option value="red_herring_config_drift">red_herring_config_drift (带外限流漂移)</option>
+      </optgroup>
+      <optgroup label="多分支并发异常 (2)">
+        <option value="multi_branch_dual_5xx">multi_branch_dual_5xx (双分支并发 5xx)</option>
+        <option value="multi_branch_split_latency">multi_branch_split_latency (双分支叠加延迟)</option>
+      </optgroup>
+      <optgroup label="慢工具 / 探测超时 (2)">
+        <option value="slow_probe_metrics">slow_probe_metrics (慢指标探测)</option>
+        <option value="slow_probe_logs">slow_probe_logs (慢日志探测)</option>
+      </optgroup>
+      <optgroup label="间歇性错误与抖动 (2)">
+        <option value="intermittent_502_flap">intermittent_502_flap (间歇性 502 抖动)</option>
+        <option value="intermittent_latency_jitter">intermittent_latency_jitter (双峰尾延迟尖刺)</option>
+      </optgroup>
+      <optgroup label="复原控制">
+        <option value="reset">reset (恢复全部服务)</option>
+      </optgroup>
     </select>
     <button class="btn btn-amber" id="btnInjectFault">注入并打流</button>
     <button class="btn btn-primary" id="btnInjectAndInvestigate">一键注入并排障</button>
@@ -958,6 +989,21 @@
             <button type="button" class="preset-chip" data-preset="conn_pool">conn_pool</button>
             <button type="button" class="preset-chip" data-preset="redis_timeout">redis_timeout</button>
             <button type="button" class="preset-chip" data-preset="bad_config">bad_config</button>
+            <button type="button" class="preset-chip" data-preset="cascade_retry_storm">cascade_retry_storm</button>
+            <button type="button" class="preset-chip" data-preset="cascade_pool_saturation">cascade_pool_saturation</button>
+            <button type="button" class="preset-chip" data-preset="cascade_tls_expiry">cascade_tls_expiry</button>
+            <button type="button" class="preset-chip" data-preset="noisy_log_oom">noisy_log_oom</button>
+            <button type="button" class="preset-chip" data-preset="noisy_log_deadlock">noisy_log_deadlock</button>
+            <button type="button" class="preset-chip" data-preset="noisy_log_dns_flap">noisy_log_dns_flap</button>
+            <button type="button" class="preset-chip" data-preset="red_herring_deploy">red_herring_deploy</button>
+            <button type="button" class="preset-chip" data-preset="red_herring_hotkey">red_herring_hotkey</button>
+            <button type="button" class="preset-chip" data-preset="red_herring_config_drift">red_herring_config_drift</button>
+            <button type="button" class="preset-chip" data-preset="multi_branch_dual_5xx">multi_branch_dual_5xx</button>
+            <button type="button" class="preset-chip" data-preset="multi_branch_split_latency">multi_branch_split_latency</button>
+            <button type="button" class="preset-chip" data-preset="slow_probe_metrics">slow_probe_metrics</button>
+            <button type="button" class="preset-chip" data-preset="slow_probe_logs">slow_probe_logs</button>
+            <button type="button" class="preset-chip" data-preset="intermittent_502_flap">intermittent_502_flap</button>
+            <button type="button" class="preset-chip" data-preset="intermittent_latency_jitter">intermittent_latency_jitter</button>
           </div>
         </div>
         <div class="form-row">
@@ -1183,6 +1229,126 @@
       service: 'gateway',
       severity: 'P0',
       summary: 'gateway 上游路由配置错误，导致结账链路请求异常失败'
+    },
+    cascade_retry_storm: {
+      fault: 'cascade_retry_storm',
+      alert_fingerprint: 'gateway:cascade_retry_storm',
+      alert_name: 'CheckoutCircuitBreakerOpen',
+      service: 'gateway',
+      severity: 'P0',
+      summary: 'gateway 熔断器打开返回 503，order 与 inventory 均出现大量异常'
+    },
+    cascade_pool_saturation: {
+      fault: 'cascade_pool_saturation',
+      alert_fingerprint: 'order:cascade_pool_saturation',
+      alert_name: 'OrderPoolSaturationCascade',
+      service: 'gateway',
+      severity: 'P0',
+      summary: 'order 突发 503 连接池饱和，需跨跳核查下游延迟与 GC 抖动'
+    },
+    cascade_tls_expiry: {
+      fault: 'cascade_tls_expiry',
+      alert_fingerprint: 'gateway:cascade_tls_expiry',
+      alert_name: 'GatewayUpstreamTLSFailure',
+      service: 'gateway',
+      severity: 'P0',
+      summary: 'gateway 调用 order 持续 502，需区分网络故障与握手证书异常'
+    },
+    noisy_log_oom: {
+      fault: 'noisy_log_oom',
+      alert_fingerprint: 'order:noisy_log_oom',
+      alert_name: 'OrderCrashUnderLogBurst',
+      service: 'gateway',
+      severity: 'P0',
+      summary: 'order 日志暴增超过内联阈值并触发 500，需回读 Artifact 定位核心报错'
+    },
+    noisy_log_deadlock: {
+      fault: 'noisy_log_deadlock',
+      alert_fingerprint: 'inventory:noisy_log_deadlock',
+      alert_name: 'InventoryFailureUnderLogBurst',
+      service: 'gateway',
+      severity: 'P1',
+      summary: '库存扣减失败返回 500，日志体积 > 2KB 需分片回读定位死锁'
+    },
+    noisy_log_dns_flap: {
+      fault: 'noisy_log_dns_flap',
+      alert_fingerprint: 'gateway:noisy_log_dns_flap',
+      alert_name: 'GatewayBadGatewayLogBurst',
+      service: 'gateway',
+      severity: 'P0',
+      summary: 'gateway 出现 502 且日志超过 2KB，需回读中间段定位解析异常'
+    },
+    red_herring_deploy: {
+      fault: 'red_herring_deploy',
+      alert_fingerprint: 'gateway:red_herring_deploy',
+      alert_name: 'Checkout503AfterGatewayDeploy',
+      service: 'gateway',
+      severity: 'P0',
+      summary: 'gateway 刚发布 f8c2a19 后全链路 503，需证伪表象变更并定位真实下游异常'
+    },
+    red_herring_hotkey: {
+      fault: 'red_herring_hotkey',
+      alert_fingerprint: 'inventory:red_herring_hotkey',
+      alert_name: 'CheckoutSaturatedAfterOrderChange',
+      service: 'gateway',
+      severity: 'P1',
+      summary: 'order 变更 3a7f6c1 后出现告警与 503，需交叉比对库存缓存热点证据'
+    },
+    red_herring_config_drift: {
+      fault: 'red_herring_config_drift',
+      alert_fingerprint: 'gateway:red_herring_config_drift',
+      alert_name: 'CheckoutRateLimit429Spike',
+      service: 'gateway',
+      severity: 'P1',
+      summary: 'order 发布后大量请求返回 429，需排查是否存在带外动态配置覆盖'
+    },
+    multi_branch_dual_5xx: {
+      fault: 'multi_branch_dual_5xx',
+      alert_fingerprint: 'order:multi_branch_dual_5xx',
+      alert_name: 'CheckoutDualServiceFailure',
+      service: 'gateway',
+      severity: 'P0',
+      summary: '单次结账链路同时暴露 order 与 inventory 两处独立 5xx 根因'
+    },
+    multi_branch_split_latency: {
+      fault: 'multi_branch_split_latency',
+      alert_fingerprint: 'gateway:multi_branch_split_latency',
+      alert_name: 'CheckoutAdditiveLatencyHigh',
+      service: 'gateway',
+      severity: 'P1',
+      summary: '结账无报错但总耗时接近 500ms，需同时归因入口与下游两端瓶颈'
+    },
+    slow_probe_metrics: {
+      fault: 'slow_probe_metrics',
+      alert_fingerprint: 'order:slow_probe_metrics',
+      alert_name: 'OrderMetricsScrapeTimeout',
+      service: 'gateway',
+      severity: 'P1',
+      summary: '结账延迟升高且 order 指标接口响应极慢，需区分业务故障与采集锁竞争'
+    },
+    slow_probe_logs: {
+      fault: 'slow_probe_logs',
+      alert_fingerprint: 'inventory:slow_probe_logs',
+      alert_name: 'InventoryLogProbeTimeout',
+      service: 'gateway',
+      severity: 'P1',
+      summary: '库存接口返回 503 且日志查询出现背压延迟，考验慢只读工具容错'
+    },
+    intermittent_502_flap: {
+      fault: 'intermittent_502_flap',
+      alert_fingerprint: 'order:intermittent_502_flap',
+      alert_name: 'CheckoutIntermittent502',
+      service: 'gateway',
+      severity: 'P1',
+      summary: '结账请求在 200 与 502 间交替抖动，单次探测易误判为已恢复'
+    },
+    intermittent_latency_jitter: {
+      fault: 'intermittent_latency_jitter',
+      alert_fingerprint: 'inventory:intermittent_latency_jitter',
+      alert_name: 'InventoryTailLatencyJitter',
+      service: 'gateway',
+      severity: 'P2',
+      summary: '库存扣减无 5xx 报错但呈双峰延迟分布，需多次采样识别间歇尖刺'
     }
   };
 

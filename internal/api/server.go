@@ -18,6 +18,7 @@ import (
 	"github.com/opspi/opspi/internal/middleware"
 	"github.com/opspi/opspi/internal/scheduler"
 	"github.com/opspi/opspi/internal/store"
+	"github.com/opspi/opspi/lab/scenarios"
 )
 
 const (
@@ -83,6 +84,7 @@ func NewServer(st store.Store, bus eventbus.EventBus, sched *scheduler.Scheduler
 	mux.HandleFunc("POST /api/v1/incidents/{id}/cancel", s.handleCancelIncident)
 	mux.HandleFunc("POST /api/v1/approvals/{id}/decision", s.handleApprovalDecision)
 	mux.HandleFunc("GET /api/v1/lab/status", s.handleLabStatus)
+	mux.HandleFunc("GET /api/v1/lab/scenarios", s.handleLabScenarios)
 	mux.HandleFunc("POST /api/v1/lab/fault", s.handleLabFault)
 
 	if cfg.UIHandler != nil {
@@ -491,30 +493,59 @@ type labFaultRequest struct {
 }
 
 type labFaultResponse struct {
-	OK                bool   `json:"ok"`
-	LabReachable      bool   `json:"lab_reachable"`
-	Fault             string `json:"fault"`
-	TargetService     string `json:"target_service"`
-	CheckoutTriggered bool   `json:"checkout_triggered"`
-	CheckoutStatus    int    `json:"checkout_status"`
-	CheckoutLatencyMs int64  `json:"checkout_latency_ms"`
-	CheckoutBody      string `json:"checkout_body"`
-	Error             string `json:"error"`
+	OK                bool     `json:"ok"`
+	LabReachable      bool     `json:"lab_reachable"`
+	Fault             string   `json:"fault"`
+	TargetService     string   `json:"target_service"`
+	TargetServices    []string `json:"target_services,omitempty"`
+	CheckoutTriggered bool     `json:"checkout_triggered"`
+	CheckoutStatus    int      `json:"checkout_status"`
+	CheckoutLatencyMs int64    `json:"checkout_latency_ms"`
+	CheckoutBody      string   `json:"checkout_body"`
+	Error             string   `json:"error"`
 }
 
-func resolveFaultTarget(fault string) (string, bool) {
-	switch fault {
-	case "slow_sql", "code_500", "conn_pool":
-		return "order", true
-	case "redis_timeout":
-		return "inventory", true
-	case "bad_config":
-		return "gateway", true
-	case "reset":
-		return "all", true
-	default:
-		return "", false
+func (s *Server) handleLabScenarios(w http.ResponseWriter, _ *http.Request) {
+	all := scenarios.List()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":      len(all),
+		"categories": scenarios.Categories(),
+		"scenarios":  all,
+	})
+}
+
+func resolveFaultTargets(fault string) (string, []string, bool) {
+	if fault == "reset" {
+		return "all", append([]string(nil), scenarios.AllServices...), true
 	}
+	sc, ok := scenarios.Lookup(fault)
+	if !ok {
+		return "", nil, false
+	}
+	return sc.TargetString(), sc.Targets, true
+}
+
+func (s *Server) postServiceFault(parentCtx context.Context, client *http.Client, tgt labServiceTarget, fault string) (reachable bool, err error) {
+	payload, _ := json.Marshal(map[string]string{"fault": fault})
+	fCtx, fCancel := context.WithTimeout(parentCtx, labProbeTimeout)
+	defer fCancel()
+
+	fReq, err := http.NewRequestWithContext(fCtx, http.MethodPost, tgt.url+"/debug/fault", bytes.NewReader(payload))
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", tgt.name, err)
+	}
+	fReq.Header.Set("Content-Type", "application/json")
+	fResp, err := client.Do(fReq)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", tgt.name, err)
+	}
+	b, _ := io.ReadAll(io.LimitReader(fResp.Body, 4096))
+	fResp.Body.Close()
+
+	if fResp.StatusCode >= 400 {
+		return true, fmt.Errorf("%s: http %d: %s", tgt.name, fResp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return true, nil
 }
 
 func (s *Server) handleLabFault(w http.ResponseWriter, r *http.Request) {
@@ -525,56 +556,48 @@ func (s *Server) handleLabFault(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fault := strings.TrimSpace(strings.ToLower(req.Fault))
-	targetService, valid := resolveFaultTarget(fault)
+	targetLabel, targetNames, valid := resolveFaultTargets(fault)
 	if !valid {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "unknown fault; must be one of slow_sql, code_500, conn_pool, redis_timeout, bad_config, reset",
+			"error": "unknown fault; must be one of " + strings.Join(scenarios.Names(), ", ") + ", reset",
 		})
 		return
 	}
 
-	var targets []labServiceTarget
-	if targetService == "all" {
-		targets = s.labServiceTargets()
-	} else {
-		targets = []labServiceTarget{{name: targetService, url: s.labServiceURL(targetService)}}
-	}
-
+	allTargets := s.labServiceTargets()
 	faultClient := &http.Client{Timeout: labProbeTimeout}
-	payload, _ := json.Marshal(map[string]string{"fault": fault})
 
 	respBody := labFaultResponse{
-		OK:            true,
-		Fault:         fault,
-		TargetService: targetService,
+		OK:             true,
+		Fault:          fault,
+		TargetService:  targetLabel,
+		TargetServices: targetNames,
 	}
 
 	var errs []string
-	for _, tgt := range targets {
-		fCtx, fCancel := context.WithTimeout(r.Context(), labProbeTimeout)
-		fReq, err := http.NewRequestWithContext(fCtx, http.MethodPost, tgt.url+"/debug/fault", bytes.NewReader(payload))
-		if err != nil {
-			fCancel()
-			respBody.OK = false
-			errs = append(errs, fmt.Sprintf("%s: %v", tgt.name, err))
-			continue
+	// Always reset all 3 services first so switching scenarios never leaves stale fault state.
+	for _, tgt := range allTargets {
+		reachable, err := s.postServiceFault(r.Context(), faultClient, tgt, "reset")
+		if reachable {
+			respBody.LabReachable = true
 		}
-		fReq.Header.Set("Content-Type", "application/json")
-		fResp, err := faultClient.Do(fReq)
 		if err != nil {
-			fCancel()
 			respBody.OK = false
-			errs = append(errs, fmt.Sprintf("%s: %v", tgt.name, err))
-			continue
+			errs = append(errs, err.Error())
 		}
-		b, _ := io.ReadAll(io.LimitReader(fResp.Body, 4096))
-		fResp.Body.Close()
-		fCancel()
+	}
 
-		respBody.LabReachable = true
-		if fResp.StatusCode >= 400 {
-			respBody.OK = false
-			errs = append(errs, fmt.Sprintf("%s: http %d: %s", tgt.name, fResp.StatusCode, strings.TrimSpace(string(b))))
+	if fault != "reset" {
+		for _, svc := range targetNames {
+			tgt := labServiceTarget{name: svc, url: s.labServiceURL(svc)}
+			reachable, err := s.postServiceFault(r.Context(), faultClient, tgt, fault)
+			if reachable {
+				respBody.LabReachable = true
+			}
+			if err != nil {
+				respBody.OK = false
+				errs = append(errs, err.Error())
+			}
 		}
 	}
 
