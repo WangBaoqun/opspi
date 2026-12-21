@@ -6,3 +6,4 @@ sidecar-pi/dist/
 .idea/
 *.log
 .DS_Store
+.scratch/

@@ -666,10 +666,15 @@
     font-weight: 600;
     color: var(--text-primary);
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
     margin-bottom: 9px;
+  }
+  .section-title > span:first-child {
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .approval-card {
@@ -1919,7 +1924,13 @@
       if (['fork_started', 'fork_joined', 'approval_required', 'final_report', 'done', 'cancelled', 'error'].includes(ev.type)) {
         refreshSelectedDetail();
         if (ev.type === 'approval_required') {
-          showToast(`⚠ 需要人工审批：${payload?.tool_name || '高危写操作'}`, 'warn', 6000);
+          const curStatus = state.selectedDetail?.incident?.status;
+          const approvalId = payload?.id || payload?.approval_id;
+          const alreadyDecided = approvalId && (state.selectedDetail?.approvals || []).some((a) => a.id === approvalId && a.status !== 'pending');
+          const terminalReached = state.events.some((e) => e.terminal || e.type === 'final_report');
+          if (!alreadyDecided && !terminalReached && (!curStatus || isActiveStatus(curStatus))) {
+            showToast(`⚠ 需要人工审批：${payload?.tool_name || '高危写操作'}`, 'warn', 6000);
+          }
         }
         if (ev.terminal) {
           loadIncidents();
@@ -2144,14 +2155,18 @@
       };
       const m = labelMap[ev.type];
       const text = p ? prettyJson(p) : (ev.delta || '');
+      const isRedundantDone = ev.type === 'done' && p && p.result && state.events.some((e) => e.type === 'final_report');
+      const bodyHtml = isRedundantDone
+        ? `<div class="ev-body" style="color:var(--text-secondary);">排障已收敛至终态，完整根因报告见上方 <strong>final_report</strong> 卡片。</div>
+           <details style="margin-top:6px;"><summary style="cursor:pointer;font-size:11px;color:var(--text-muted);">展开原始 done JSON</summary><pre class="ev-code" style="margin-top:6px;">${escapeHtml(text)}</pre></details>`
+        : `${ev.delta && p ? `<div class="ev-body">${escapeHtml(ev.delta)}</div>` : ''}${text ? `<pre class="ev-code">${escapeHtml(text)}</pre>` : ''}`;
       return `<article class="ev-card type-${escapeHtml(ev.type)}">
         <div class="ev-head">
           <span class="badge ${m.b}">${m.t}</span>
           ${branchPill}
           <span class="ev-seq">${escapeHtml(seq)}</span>
         </div>
-        ${ev.delta && p ? `<div class="ev-body">${escapeHtml(ev.delta)}</div>` : ''}
-        ${text ? `<pre class="ev-code">${escapeHtml(text)}</pre>` : ''}
+        ${bodyHtml}
       </article>`;
     }
 
@@ -2202,7 +2217,7 @@
         </div>
         <div class="form-row">
           <label class="form-label">审批意见 (reason)</label>
-          <input class="input js-reason" value="${escapeHtml(reasonVal)}" placeholder="确认慢 SQL 影响结账链路，批准回滚">
+          <input class="input js-reason" value="${escapeHtml(reasonVal)}" placeholder="确认 ${escapeHtml(a.args?.deployment || a.args?.service || '目标服务')} 根因与影响范围，填写审批意见">
         </div>
         <div class="approval-actions">
           <button type="button" class="btn btn-emerald js-approve">✓ 批准执行</button>
