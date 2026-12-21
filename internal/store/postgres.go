@@ -56,7 +56,7 @@ func (p *PGStore) CreateOrReuseActiveIncident(ctx context.Context, inc Incident)
 		WHERE status IN ('pending', 'running', 'waiting_approval')
 		DO NOTHING
 		RETURNING id, tenant_id, alert_fingerprint, alert_name, service, severity, summary, status, phase,
-		          active_node_id, total_tokens, result_json, error_message, created_at, updated_at`
+		          active_node_id, total_tokens, metrics_json, result_json, error_message, created_at, updated_at`
 
 	created, err := scanIncident(p.pool.QueryRow(ctx, insertSQL,
 		inc.ID, inc.TenantID, inc.AlertFingerprint, inc.AlertName, inc.Service, inc.Severity, inc.Summary, inc.Status, inc.Phase,
@@ -70,7 +70,7 @@ func (p *PGStore) CreateOrReuseActiveIncident(ctx context.Context, inc Incident)
 
 	const selectActiveSQL = `
 		SELECT id, tenant_id, alert_fingerprint, alert_name, service, severity, summary, status, phase,
-		       active_node_id, total_tokens, result_json, error_message, created_at, updated_at
+		       active_node_id, total_tokens, metrics_json, result_json, error_message, created_at, updated_at
 		FROM incidents
 		WHERE tenant_id = $1 AND alert_fingerprint = $2 AND status IN ('pending', 'running', 'waiting_approval')
 		LIMIT 1`
@@ -85,7 +85,7 @@ func (p *PGStore) CreateOrReuseActiveIncident(ctx context.Context, inc Incident)
 func (p *PGStore) GetIncident(ctx context.Context, tenantID, id string) (Incident, error) {
 	const q = `
 		SELECT id, tenant_id, alert_fingerprint, alert_name, service, severity, summary, status, phase,
-		       active_node_id, total_tokens, result_json, error_message, created_at, updated_at
+		       active_node_id, total_tokens, metrics_json, result_json, error_message, created_at, updated_at
 		FROM incidents WHERE id = $1`
 	inc, err := scanIncident(p.pool.QueryRow(ctx, q, id))
 	if err != nil {
@@ -109,7 +109,7 @@ func (p *PGStore) ListIncidents(ctx context.Context, tenantID string, limit int)
 	if tenantID != "" {
 		const q = `
 			SELECT id, tenant_id, alert_fingerprint, alert_name, service, severity, summary, status, phase,
-			       active_node_id, total_tokens, result_json, error_message, created_at, updated_at
+			       active_node_id, total_tokens, metrics_json, result_json, error_message, created_at, updated_at
 			FROM incidents
 			WHERE tenant_id = $1
 			ORDER BY created_at DESC
@@ -118,7 +118,7 @@ func (p *PGStore) ListIncidents(ctx context.Context, tenantID string, limit int)
 	} else {
 		const q = `
 			SELECT id, tenant_id, alert_fingerprint, alert_name, service, severity, summary, status, phase,
-			       active_node_id, total_tokens, result_json, error_message, created_at, updated_at
+			       active_node_id, total_tokens, metrics_json, result_json, error_message, created_at, updated_at
 			FROM incidents
 			ORDER BY created_at DESC
 			LIMIT $1`
@@ -155,6 +155,30 @@ func (p *PGStore) UpdateIncidentState(ctx context.Context, id, status, phase str
 		    updated_at = now()
 		WHERE id = $1`
 	tag, err := p.pool.Exec(ctx, q, id, status, phase, activeNodeID, resParam, errMsg)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *PGStore) UpdateIncidentMetrics(ctx context.Context, id string, totalTokens int, metricsJSON json.RawMessage) error {
+	if totalTokens < 0 {
+		totalTokens = 0
+	}
+	var metricsParam any
+	if len(metricsJSON) > 0 {
+		metricsParam = []byte(metricsJSON)
+	}
+	const q = `
+		UPDATE incidents
+		SET total_tokens = $2,
+		    metrics_json = COALESCE($3::jsonb, metrics_json),
+		    updated_at = now()
+		WHERE id = $1`
+	tag, err := p.pool.Exec(ctx, q, id, totalTokens, metricsParam)
 	if err != nil {
 		return err
 	}
@@ -393,14 +417,16 @@ func (p *PGStore) Close() error {
 
 func scanIncident(row pgx.Row) (Incident, error) {
 	var inc Incident
+	var metricsRaw []byte
 	var raw []byte
 	var created, updated time.Time
 	if err := row.Scan(
 		&inc.ID, &inc.TenantID, &inc.AlertFingerprint, &inc.AlertName, &inc.Service, &inc.Severity, &inc.Summary,
-		&inc.Status, &inc.Phase, &inc.ActiveNodeID, &inc.TotalTokens, &raw, &inc.ErrorMessage, &created, &updated,
+		&inc.Status, &inc.Phase, &inc.ActiveNodeID, &inc.TotalTokens, &metricsRaw, &raw, &inc.ErrorMessage, &created, &updated,
 	); err != nil {
 		return Incident{}, err
 	}
+	inc.MetricsJSON = NormalizeMetricsJSON(metricsRaw)
 	inc.ResultJSON = raw
 	inc.CreatedAt = created
 	inc.UpdatedAt = updated
