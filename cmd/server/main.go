@@ -19,11 +19,18 @@ import (
 	"github.com/opspi/opspi/internal/scheduler"
 	"github.com/opspi/opspi/internal/sidecar"
 	"github.com/opspi/opspi/internal/store"
+	"github.com/opspi/opspi/internal/telemetry"
 	"github.com/opspi/opspi/internal/web"
 )
 
 func main() {
 	ctx := context.Background()
+
+	otelProvider, err := telemetry.InitFromEnv(ctx)
+	if err != nil {
+		log.Fatalf("init opentelemetry: %v", err)
+	}
+	log.Printf("[opspi] otel tracing: mode=%s service=%s", otelProvider.Mode(), otelProvider.ServiceName())
 
 	addr := envOr("OPSPI_ADDR", ":8090")
 	labURL := envOr("OPSPI_LAB_URL", "http://127.0.0.1:8081")
@@ -124,6 +131,11 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
+	otelCtx, otelCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer otelCancel()
+	if err := otelProvider.Shutdown(otelCtx); err != nil {
+		log.Printf("[opspi] otel shutdown error: %v", err)
+	}
 	log.Println("[opspi] graceful shutdown complete")
 }
 

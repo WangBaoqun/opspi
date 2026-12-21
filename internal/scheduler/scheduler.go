@@ -12,6 +12,9 @@ import (
 	"github.com/opspi/opspi/internal/eventbus"
 	"github.com/opspi/opspi/internal/sidecar"
 	"github.com/opspi/opspi/internal/store"
+	"github.com/opspi/opspi/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var ErrCapacityExceeded = errors.New("scheduler max concurrent incidents reached")
@@ -87,21 +90,21 @@ func (s *Scheduler) Submit(ctx context.Context, req SubmitRequest) (store.Incide
 		return inc, true, nil
 	}
 
-	if !s.launchIncident(inc, nil, 0) {
+	if !s.launchIncident(ctx, inc, nil, 0) {
 		_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusFailed, "", nil, nil, ErrCapacityExceeded.Error())
 		return store.Incident{}, false, ErrCapacityExceeded
 	}
 	return inc, false, nil
 }
 
-func (s *Scheduler) launchIncident(inc store.Incident, initialLeafID *string, startSeq int64) bool {
+func (s *Scheduler) launchIncident(ctx context.Context, inc store.Incident, initialLeafID *string, startSeq int64) bool {
 	select {
 	case s.sem <- struct{}{}:
 	default:
 		return false
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
+	runCtx, cancel := context.WithCancel(telemetry.DetachContext(ctx))
 	s.mu.Lock()
 	s.active[inc.ID] = cancel
 	s.mu.Unlock()
@@ -122,6 +125,34 @@ func (s *Scheduler) launchIncident(inc store.Incident, initialLeafID *string, st
 }
 
 func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, initialLeafID *string, startSeq int64) {
+	ctx, incSpan := telemetry.Tracer().Start(ctx, "incident.run",
+		trace.WithAttributes(
+			attribute.String("opspi.incident_id", inc.ID),
+			attribute.String("opspi.tenant_id", inc.TenantID),
+			attribute.String("opspi.alert_name", inc.AlertName),
+			attribute.String("opspi.alert_fingerprint", inc.AlertFingerprint),
+			attribute.String("opspi.service", inc.Service),
+			attribute.String("opspi.severity", inc.Severity),
+		),
+	)
+	finalStatus := store.StatusFailed
+	totalTokens := inc.TotalTokens
+	var finalErr error
+	defer func() {
+		incSpan.SetAttributes(
+			attribute.String("opspi.status", finalStatus),
+			attribute.Int("opspi.total_tokens", totalTokens),
+		)
+		if finalStatus == store.StatusCancelled {
+			incSpan.SetAttributes(attribute.Bool("opspi.cancelled", true))
+		}
+		if finalErr != nil {
+			incSpan.SetAttributes(attribute.String("opspi.error", finalErr.Error()))
+			telemetry.RecordError(incSpan, finalErr)
+		}
+		incSpan.End()
+	}()
+
 	_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusRunning, "triage", nil, nil, "")
 
 	var seqCounter atomic.Int64
@@ -201,7 +232,16 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 	// =========================================================================
 	// STAGE 1: Triage on main branch -> produces 1..3 structured hypotheses
 	// =========================================================================
-	triageRaw, err := s.sidecar.Run(ctx, sidecar.RunParams{
+	triageCtx, triageSpan := telemetry.Tracer().Start(ctx, "incident.triage",
+		trace.WithAttributes(
+			attribute.String("opspi.incident_id", inc.ID),
+			attribute.String("opspi.tenant_id", inc.TenantID),
+			attribute.String("opspi.branch", "main"),
+			attribute.String("opspi.stage", "triage"),
+			attribute.String("opspi.phase", "triage"),
+		),
+	)
+	triageRaw, err := s.sidecar.Run(triageCtx, sidecar.RunParams{
 		IncidentID: inc.ID,
 		AlertName:  inc.AlertName,
 		Service:    inc.Service,
@@ -213,15 +253,36 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		Budget:     sidecar.RunBudget{MaxSteps: 4, TimeoutMS: 20000},
 	}, makeEventHandler("main", &mainLeafID))
 	if s.handleStageFailure(ctx, inc.ID, mainLeafID, err) {
+		if ctx.Err() != nil {
+			finalStatus = store.StatusCancelled
+			finalErr = ctx.Err()
+			triageSpan.SetAttributes(attribute.Bool("opspi.cancelled", true))
+			telemetry.RecordError(triageSpan, ctx.Err())
+		} else {
+			finalErr = err
+			telemetry.RecordError(triageSpan, err)
+		}
+		triageSpan.End()
 		return
 	}
 
 	hypotheses := parseHypotheses(triageRaw, inc.Service)
+	triageSpan.SetAttributes(attribute.Int("opspi.hypotheses_count", len(hypotheses)))
+	triageSpan.End()
 	triageForkParent := mainLeafID
 
 	// =========================================================================
 	// STAGE 2: Speculative Fork-Join (parallel Sidecar branches sharing parent_id)
 	// =========================================================================
+	invCtx, invSpan := telemetry.Tracer().Start(ctx, "incident.investigate",
+		trace.WithAttributes(
+			attribute.String("opspi.incident_id", inc.ID),
+			attribute.String("opspi.tenant_id", inc.TenantID),
+			attribute.String("opspi.stage", "investigate"),
+			attribute.String("opspi.phase", "investigate"),
+			attribute.Int("opspi.branch_count", len(hypotheses)),
+		),
+	)
 	_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusRunning, "investigate", mainLeafID, nil, "")
 	forkPayload, _ := json.Marshal(map[string]any{
 		"parent_node_id": triageForkParent,
@@ -236,13 +297,31 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 	})
 
 	findings := make([]sidecar.BranchFinding, len(hypotheses))
+	branchSpans := make([]trace.Span, len(hypotheses))
+	branchEnds := make([]time.Time, len(hypotheses))
 	var forkWg sync.WaitGroup
 	for i, hyp := range hypotheses {
 		forkWg.Add(1)
 		go func(idx int, h sidecar.Hypothesis) {
 			defer forkWg.Done()
-			branchCtx, branchCancel := context.WithTimeout(ctx, s.branchTimeout)
+			branchCtx, branchCancel := context.WithTimeout(invCtx, s.branchTimeout)
 			defer branchCancel()
+
+			branchCtx, branchSpan := telemetry.Tracer().Start(branchCtx, "investigate.branch",
+				trace.WithAttributes(
+					attribute.String("opspi.incident_id", inc.ID),
+					attribute.String("opspi.tenant_id", inc.TenantID),
+					attribute.String("opspi.branch", h.BranchName),
+					attribute.String("opspi.stage", "investigate_branch"),
+					attribute.String("opspi.phase", "investigate"),
+					attribute.String("opspi.target_service", h.TargetService),
+					attribute.String("opspi.hypothesis", h.Hypothesis),
+				),
+			)
+			branchSpans[idx] = branchSpan
+			defer func() {
+				branchEnds[idx] = time.Now()
+			}()
 
 			// Each branch forks from the same triage leaf node.
 			var branchLeaf *string
@@ -272,6 +351,11 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 					Confirmed:     false,
 					Error:         bErr.Error(),
 				}
+				if branchCtx.Err() != nil {
+					branchSpan.SetAttributes(attribute.Bool("opspi.cancelled", true))
+				}
+				branchSpan.SetAttributes(attribute.String("opspi.error", bErr.Error()))
+				telemetry.RecordError(branchSpan, bErr)
 				return
 			}
 			var f sidecar.BranchFinding
@@ -293,17 +377,41 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 				f.TargetService = h.TargetService
 			}
 			findings[idx] = f
+			branchSpan.SetAttributes(
+				attribute.Bool("opspi.confirmed", f.Confirmed),
+				attribute.Float64("opspi.confidence", f.Confidence),
+			)
 		}(i, hyp)
 	}
 	forkWg.Wait()
 
 	if ctx.Err() != nil {
+		for i, sp := range branchSpans {
+			if sp != nil {
+				sp.SetAttributes(
+					attribute.String("opspi.branch_status", "cancelled"),
+					attribute.Bool("opspi.cancelled", true),
+				)
+				sp.End(trace.WithTimestamp(branchEnds[i]))
+			}
+		}
+		invSpan.SetAttributes(attribute.Bool("opspi.cancelled", true))
+		telemetry.RecordError(invSpan, ctx.Err())
+		invSpan.End()
+		finalStatus = store.StatusCancelled
+		finalErr = ctx.Err()
 		s.finalizeCancel(inc.ID, ctx.Err().Error())
 		return
 	}
 
 	// Mark confirmed branches as "merged" and disproved/errored branches as "pruned".
 	mergedBranches, prunedBranches := s.pruneBranches(inc.ID, findings)
+	endBranchSpans(branchSpans, branchEnds, findings, mergedBranches)
+	invSpan.SetAttributes(
+		attribute.StringSlice("opspi.merged_branches", mergedBranches),
+		attribute.StringSlice("opspi.pruned_branches", prunedBranches),
+	)
+	invSpan.End()
 	joinPayload, _ := json.Marshal(map[string]any{
 		"merged_branches": mergedBranches,
 		"pruned_branches": prunedBranches,
@@ -320,8 +428,19 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 	// =========================================================================
 	// STAGE 3: Merge & Remediate on main branch (human approval gate + final report)
 	// =========================================================================
+	mergeCtx, mergeSpan := telemetry.Tracer().Start(ctx, "incident.merge",
+		trace.WithAttributes(
+			attribute.String("opspi.incident_id", inc.ID),
+			attribute.String("opspi.tenant_id", inc.TenantID),
+			attribute.String("opspi.branch", "main"),
+			attribute.String("opspi.stage", "merge"),
+			attribute.String("opspi.phase", "verify"),
+			attribute.StringSlice("opspi.merged_branches", mergedBranches),
+			attribute.StringSlice("opspi.pruned_branches", prunedBranches),
+		),
+	)
 	_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusRunning, "verify", mainLeafID, nil, "")
-	result, err := s.sidecar.Run(ctx, sidecar.RunParams{
+	result, err := s.sidecar.Run(mergeCtx, sidecar.RunParams{
 		IncidentID:     inc.ID,
 		AlertName:      inc.AlertName,
 		Service:        inc.Service,
@@ -334,8 +453,28 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		Budget:         sidecar.RunBudget{MaxSteps: 5, TimeoutMS: 60000},
 	}, makeEventHandler("main", &mainLeafID))
 	if s.handleStageFailure(ctx, inc.ID, mainLeafID, err) {
+		if ctx.Err() != nil {
+			finalStatus = store.StatusCancelled
+			finalErr = ctx.Err()
+			mergeSpan.SetAttributes(attribute.Bool("opspi.cancelled", true))
+			telemetry.RecordError(mergeSpan, ctx.Err())
+		} else {
+			finalErr = err
+			telemetry.RecordError(mergeSpan, err)
+		}
+		mergeSpan.End()
 		return
 	}
+
+	if latest, gErr := s.store.GetIncident(context.Background(), inc.TenantID, inc.ID); gErr == nil && latest.TotalTokens > totalTokens {
+		totalTokens = latest.TotalTokens
+	}
+	if extracted := extractTotalTokens(result); extracted > totalTokens {
+		totalTokens = extracted
+	}
+	mergeSpan.SetAttributes(attribute.Int("opspi.total_tokens", totalTokens))
+	mergeSpan.End()
+	finalStatus = store.StatusCompleted
 
 	_ = s.store.UpdateIncidentState(context.Background(), inc.ID, store.StatusCompleted, "", mainLeafID, result, "")
 	donePayload, _ := json.Marshal(map[string]any{"incident_id": inc.ID, "result": json.RawMessage(result)})
@@ -501,4 +640,41 @@ func mapEventTypeToRole(evType string) string {
 	default:
 		return "system_summary"
 	}
+}
+
+func endBranchSpans(spans []trace.Span, ends []time.Time, findings []sidecar.BranchFinding, mergedBranches []string) {
+	mergedSet := make(map[string]bool, len(mergedBranches))
+	for _, b := range mergedBranches {
+		mergedSet[b] = true
+	}
+	for i, sp := range spans {
+		if sp == nil {
+			continue
+		}
+		status := "pruned"
+		if i < len(findings) && mergedSet[findings[i].BranchName] {
+			status = "merged"
+		}
+		sp.SetAttributes(attribute.String("opspi.branch_status", status))
+		sp.End(trace.WithTimestamp(ends[i]))
+	}
+}
+
+func extractTotalTokens(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var payload struct {
+		TotalTokens int `json:"total_tokens"`
+		Usage       struct {
+			TotalTokens int `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return 0
+	}
+	if payload.TotalTokens > 0 {
+		return payload.TotalTokens
+	}
+	return payload.Usage.TotalTokens
 }

@@ -307,7 +307,7 @@ func (s *Scheduler) recoverIncident(
 		}
 		_ = s.store.UpdateIncidentState(ctx, inc.ID, store.StatusPending, inc.Phase, resumeLeaf, nil, "")
 		s.publishRecoveryEvent(ctx, inc.ID, inc.Phase, act)
-		if s.launchIncident(inc, resumeLeaf, resumeSeq) {
+		if s.launchIncident(ctx, inc, resumeLeaf, resumeSeq) {
 			return act, nil
 		}
 		// Scheduler capacity full: close out instead of leaving a stuck pending/running incident.

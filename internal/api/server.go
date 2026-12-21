@@ -18,6 +18,9 @@ import (
 	"github.com/opspi/opspi/internal/middleware"
 	"github.com/opspi/opspi/internal/scheduler"
 	"github.com/opspi/opspi/internal/store"
+	"github.com/opspi/opspi/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -100,7 +103,7 @@ func NewServer(st store.Store, bus eventbus.EventBus, sched *scheduler.Scheduler
 	}
 
 	rl := middleware.NewTenantRateLimiter(cfg.RateRPS, cfg.RateBurst)
-	s.handler = middleware.TenantAuth(cfg.APIKeys)(rl.Middleware(mux))
+	s.handler = telemetry.HTTPMiddleware(middleware.TenantAuth(cfg.APIKeys)(rl.Middleware(mux)))
 	return s
 }
 
@@ -131,6 +134,12 @@ func (s *Server) handleCreateIncident(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tenantID := middleware.TenantFromContext(r.Context())
+	span := trace.SpanFromContext(r.Context())
+	span.SetAttributes(
+		attribute.String("opspi.tenant_id", tenantID),
+		attribute.String("opspi.service", req.Service),
+		attribute.String("opspi.alert_name", req.AlertName),
+	)
 	inc, reused, err := s.scheduler.Submit(r.Context(), scheduler.SubmitRequest{
 		TenantID:         tenantID,
 		AlertFingerprint: req.AlertFingerprint,
@@ -140,6 +149,7 @@ func (s *Server) handleCreateIncident(w http.ResponseWriter, r *http.Request) {
 		Summary:          req.Summary,
 	})
 	if err != nil {
+		telemetry.RecordError(span, err)
 		if errors.Is(err, scheduler.ErrCapacityExceeded) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
 			return
@@ -147,6 +157,10 @@ func (s *Server) handleCreateIncident(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	span.SetAttributes(
+		attribute.String("opspi.incident_id", inc.ID),
+		attribute.Bool("opspi.deduplicated", reused),
+	)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"incident_id":  inc.ID,
@@ -251,6 +265,10 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCancelIncident(w http.ResponseWriter, r *http.Request) {
 	tenantID := middleware.TenantFromContext(r.Context())
 	id := r.PathValue("id")
+	trace.SpanFromContext(r.Context()).SetAttributes(
+		attribute.String("opspi.tenant_id", tenantID),
+		attribute.String("opspi.incident_id", id),
+	)
 
 	var body struct {
 		Reason string `json:"reason"`
@@ -295,11 +313,20 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request) 
 		body.Reviewer = "oncall"
 	}
 
+	span := trace.SpanFromContext(r.Context())
+	span.SetAttributes(
+		attribute.String("opspi.tenant_id", tenantID),
+		attribute.String("opspi.approval_id", approvalID),
+		attribute.String("opspi.approval_decision", targetStatus),
+	)
+
 	updated, err := s.store.DecideApproval(r.Context(), tenantID, approvalID, targetStatus, body.Reviewer, body.Reason)
 	if err != nil {
+		telemetry.RecordError(span, err)
 		writeStoreError(w, err)
 		return
 	}
+	span.SetAttributes(attribute.String("opspi.incident_id", updated.IncidentID))
 
 	if err := s.bus.PublishDecision(r.Context(), eventbus.ApprovalDecision{
 		ApprovalID: updated.ID,
