@@ -83,6 +83,10 @@ func (t *incidentMetricsTracker) setStageMetrics(idx int, sm store.StageMetrics)
 	if sm.Status == "" {
 		sm.Status = existing.Status
 	}
+	// Never downgrade a finalized stage back to running from an out-of-order live event.
+	if existing.Status != "" && existing.Status != "running" && sm.Status == "running" {
+		return
+	}
 	// Replace slot atomically so event stream + stage return payload never double-count.
 	// Guard against overwriting a richer snapshot with a strictly smaller token total.
 	if !t.hasSnapshot[idx] || sm.TotalTokens >= existing.TotalTokens {
@@ -167,6 +171,16 @@ func (t *incidentMetricsTracker) snapshot(now time.Time) store.IncidentMetrics {
 		out.EvidenceRejections += sm.EvidenceRejections
 		out.CompactionGuards += sm.CompactionGuards
 		out.TruncatedResults += sm.TruncatedResults
+		// Provide live phase duration fallback while a stage is still running / waiting_approval.
+		if sm.Stage == "triage" && t.triageDurationMS == 0 && sm.DurationMS > out.TriageDurationMS {
+			out.TriageDurationMS = sm.DurationMS
+		}
+		if sm.Stage == "investigate_branch" && t.investigateDurationMS == 0 && sm.DurationMS > out.InvestigateDurationMS {
+			out.InvestigateDurationMS = sm.DurationMS
+		}
+		if sm.Stage == "merge" && t.mergeDurationMS == 0 && sm.DurationMS > out.MergeDurationMS {
+			out.MergeDurationMS = sm.DurationMS
+		}
 	}
 
 	// Ensure total_tokens stays consistent even if individual stages omit it.

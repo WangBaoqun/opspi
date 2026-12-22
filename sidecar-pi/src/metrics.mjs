@@ -121,9 +121,46 @@ export function createStageMetricsTracker({ stage = "", branch = "main", startMs
     toolCalls: 0,
   };
 
+  function buildSnapshot({ status = "completed", session = null, harnessCtx = null, endMs = Date.now() } = {}) {
+    let stats = null;
+    if (session && typeof session.getSessionStats === "function") {
+      try {
+        stats = session.getSessionStats();
+      } catch {
+        stats = null;
+      }
+    }
+
+    const statsUsage = stats?.tokens ? normalizeUsage(stats.tokens) : null;
+    const useStats = Boolean(statsUsage && statsUsage.total >= live.total);
+    const usage = useStats ? statsUsage : normalizeUsage(live);
+
+    const llmTurns = Math.max(toNonNegativeInt(stats?.assistantMessages), live.llmTurns);
+    const toolCalls = Math.max(toNonNegativeInt(stats?.toolCalls), live.toolCalls);
+    const harness = summarizeHarnessGuardEvents(harnessCtx?.state?.guardEvents || []);
+    const cacheTokens = usage.cacheRead + usage.cacheWrite;
+    const totalTokens = Math.max(usage.total, usage.input + usage.output + cacheTokens);
+
+    return {
+      stage: stage || "full",
+      branch: branch || "main",
+      status,
+      input_tokens: usage.input,
+      output_tokens: usage.output,
+      cache_read_tokens: usage.cacheRead,
+      cache_write_tokens: usage.cacheWrite,
+      cache_tokens: cacheTokens,
+      total_tokens: totalTokens,
+      llm_turns: llmTurns,
+      tool_calls: toolCalls,
+      duration_ms: Math.max(0, Math.round(endMs - startMs)),
+      ...harness,
+    };
+  }
+
   return {
     recordSessionEvent(ev) {
-      if (!ev || typeof ev !== "object") return;
+      if (!ev || typeof ev !== "object") return false;
       if (ev.type === "message_end" && ev.message?.role === "assistant") {
         live.llmTurns += 1;
         const u = normalizeUsage(ev.message.usage || {});
@@ -135,48 +172,21 @@ export function createStageMetricsTracker({ stage = "", branch = "main", startMs
         if (Array.isArray(ev.message.content)) {
           live.toolCalls += ev.message.content.filter((c) => c && c.type === "toolCall").length;
         }
+        return true;
       }
+      return false;
     },
 
     recordToolCall() {
       live.toolCalls += 1;
     },
 
+    snapshot({ status = "running", session = null, harnessCtx = null, nowMs = Date.now() } = {}) {
+      return buildSnapshot({ status, session, harnessCtx, endMs: nowMs });
+    },
+
     finalize({ status = "completed", session = null, harnessCtx = null, endMs = Date.now() } = {}) {
-      let stats = null;
-      if (session && typeof session.getSessionStats === "function") {
-        try {
-          stats = session.getSessionStats();
-        } catch {
-          stats = null;
-        }
-      }
-
-      const statsUsage = stats?.tokens ? normalizeUsage(stats.tokens) : null;
-      const useStats = Boolean(statsUsage && statsUsage.total >= live.total);
-      const usage = useStats ? statsUsage : normalizeUsage(live);
-
-      const llmTurns = Math.max(toNonNegativeInt(stats?.assistantMessages), live.llmTurns);
-      const toolCalls = Math.max(toNonNegativeInt(stats?.toolCalls), live.toolCalls);
-      const harness = summarizeHarnessGuardEvents(harnessCtx?.state?.guardEvents || []);
-      const cacheTokens = usage.cacheRead + usage.cacheWrite;
-      const totalTokens = Math.max(usage.total, usage.input + usage.output + cacheTokens);
-
-      return {
-        stage: stage || "full",
-        branch: branch || "main",
-        status,
-        input_tokens: usage.input,
-        output_tokens: usage.output,
-        cache_read_tokens: usage.cacheRead,
-        cache_write_tokens: usage.cacheWrite,
-        cache_tokens: cacheTokens,
-        total_tokens: totalTokens,
-        llm_turns: llmTurns,
-        tool_calls: toolCalls,
-        duration_ms: Math.max(0, Math.round(endMs - startMs)),
-        ...harness,
-      };
+      return buildSnapshot({ status, session, harnessCtx, endMs });
     },
   };
 }

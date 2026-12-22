@@ -72,8 +72,13 @@ test("runWithPiSDK emits stage_metrics and captures tokens, turns, tools, and ha
   });
 
   const metricsEvents = events.filter((e) => e.type === "stage_metrics");
-  assert.equal(metricsEvents.length, 1);
-  const em = metricsEvents[0].payload;
+  assert.ok(metricsEvents.length >= 2, `expected live + final stage_metrics events, got ${metricsEvents.length}`);
+  const liveEvents = metricsEvents.slice(0, -1);
+  assert.ok(
+    liveEvents.every((e) => e.payload?.status === "running"),
+    "interim stage_metrics events should carry status=running",
+  );
+  const em = metricsEvents[metricsEvents.length - 1].payload;
 
   assert.ok(result.metrics, "stage result should carry metrics");
   assert.deepEqual(result.metrics, em, "event metrics and returned metrics must match");

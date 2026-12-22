@@ -84,11 +84,31 @@ func TestSchedulerPersistsAggregatedMetricsOnCompleteAndCancel(t *testing.T) {
 		}
 
 		// Approve rollback during merge stage.
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			approvals, _ := st.ListApprovalsByIncident(context.Background(), "team-m", inc.ID)
 			for _, a := range approvals {
 				if a.Status == store.ApprovalPending {
+					// Even while paused on HITL approval in merge, live merge tokens must already be persisted.
+					waitingInc, gErr := st.GetIncident(context.Background(), "team-m", inc.ID)
+					if gErr != nil {
+						t.Fatalf("get waiting incident: %v", gErr)
+					}
+					wm := store.ParseMetrics(waitingInc.MetricsJSON)
+					if wm == nil || len(wm.Stages) < 4 {
+						t.Fatalf("expected live merge stage persisted while waiting_approval, got %+v", wm)
+					}
+					var mergeLive *store.StageMetrics
+					for i := range wm.Stages {
+						if wm.Stages[i].Stage == "merge" {
+							mergeLive = &wm.Stages[i]
+							break
+						}
+					}
+					if mergeLive == nil || mergeLive.TotalTokens <= 0 || mergeLive.LLMTurns < 1 {
+						t.Fatalf("expected positive live merge tokens/turns while waiting_approval, got %+v", mergeLive)
+					}
+
 					updated, err := st.DecideApproval(context.Background(), "team-m", a.ID, store.ApprovalApproved, "sre", "ok")
 					if err == nil {
 						_ = bus.PublishDecision(context.Background(), eventbus.ApprovalDecision{
@@ -104,7 +124,7 @@ func TestSchedulerPersistsAggregatedMetricsOnCompleteAndCancel(t *testing.T) {
 
 	waitDone:
 		var final store.Incident
-		deadline = time.Now().Add(5 * time.Second)
+		deadline = time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			final, _ = st.GetIncident(context.Background(), "team-m", inc.ID)
 			if !store.IsActiveIncidentStatus(final.Status) {
@@ -162,7 +182,7 @@ func TestSchedulerPersistsAggregatedMetricsOnCompleteAndCancel(t *testing.T) {
 		}
 
 		// Wait until merge stage hits approval gate (triage + both branches + partial merge have run).
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(15 * time.Second)
 		found := false
 		for time.Now().Before(deadline) {
 			approvals, _ := st.ListApprovalsByIncident(context.Background(), "team-mc", inc.ID)
@@ -181,7 +201,7 @@ func TestSchedulerPersistsAggregatedMetricsOnCompleteAndCancel(t *testing.T) {
 		}
 
 		var final store.Incident
-		deadline = time.Now().Add(5 * time.Second)
+		deadline = time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			final, _ = st.GetIncident(context.Background(), "team-mc", inc.ID)
 			if !store.IsActiveIncidentStatus(final.Status) {

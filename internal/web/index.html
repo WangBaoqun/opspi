@@ -791,6 +791,7 @@
   .stage-dot.merge { background: var(--emerald); }
   .metrics-table {
     width: 100%;
+    table-layout: fixed;
     border-collapse: collapse;
     font-family: var(--font-mono);
     font-size: 10px;
@@ -798,10 +799,19 @@
   }
   .metrics-table th, .metrics-table td {
     text-align: left;
-    padding: 4px 5px;
+    padding: 4px 4px;
     border-bottom: 1px solid var(--border-subtle);
     white-space: nowrap;
   }
+  .metrics-table th:first-child, .metrics-table td:first-child {
+    width: 34%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .metrics-table th:nth-child(2), .metrics-table td:nth-child(2) { width: 19%; }
+  .metrics-table th:nth-child(3), .metrics-table td:nth-child(3) { width: 17%; }
+  .metrics-table th:nth-child(4), .metrics-table td:nth-child(4) { width: 13%; }
+  .metrics-table th:nth-child(5), .metrics-table td:nth-child(5) { width: 17%; }
   .metrics-table th { color: var(--text-muted); font-weight: 600; }
   .metrics-table td.num, .metrics-table th.num { text-align: right; }
   .inc-cost-chip {
@@ -1505,7 +1515,8 @@
     isAutoScroll: true,
     reviewerDraft: localStorage.getItem('opspi_reviewer') || 'sre-oncall',
     reasonDrafts: new Map(),
-    refreshingDetail: false
+    refreshingDetail: false,
+    pendingDetailRefresh: false
   };
 
   // DOM helpers
@@ -1885,8 +1896,13 @@
   }
 
   async function refreshSelectedDetail() {
-    if (!state.selectedIncidentId || state.refreshingDetail) return;
+    if (!state.selectedIncidentId) return;
+    if (state.refreshingDetail) {
+      state.pendingDetailRefresh = true;
+      return;
+    }
     state.refreshingDetail = true;
+    state.pendingDetailRefresh = false;
     const id = state.selectedIncidentId;
     try {
       const [detailRes, treeRes] = await Promise.all([
@@ -1909,6 +1925,10 @@
       }
     } finally {
       state.refreshingDetail = false;
+      if (state.pendingDetailRefresh) {
+        state.pendingDetailRefresh = false;
+        refreshSelectedDetail();
+      }
     }
   }
 
@@ -2212,16 +2232,23 @@
         });
         renderArtifactsList();
       }
-      // Track live stage metrics
+      // Track live stage metrics (merge with persisted metrics in renderMetrics; skip noisy interim running cards in timeline)
       if (ev.type === 'stage_metrics' && payload) {
         const key = `${payload.stage || ''}:${payload.branch || branch}`;
         const existingIdx = state.liveStageMetrics.findIndex((s) => `${s.stage || ''}:${s.branch || ''}` === key);
         if (existingIdx >= 0) {
-          state.liveStageMetrics[existingIdx] = payload;
+          const prev = state.liveStageMetrics[existingIdx];
+          const prevTerminal = prev && prev.status && prev.status !== 'running';
+          if (!(prevTerminal && payload.status === 'running')) {
+            state.liveStageMetrics[existingIdx] = payload;
+          }
         } else {
           state.liveStageMetrics.push(payload);
         }
         renderMetrics();
+        if (payload.status === 'running') {
+          return true;
+        }
       }
       // Track latest final_report
       if (ev.type === 'final_report' && payload) {
@@ -2630,51 +2657,105 @@
     }
 
     const persisted = safeJsonParse(inc.metrics);
-    let m = persisted && typeof persisted === 'object' ? persisted : null;
+    const hasPersisted = Boolean(persisted && typeof persisted === 'object');
+    let m = hasPersisted ? { ...persisted, stages: Array.isArray(persisted.stages) ? persisted.stages.slice() : [] } : null;
 
-    if (!m && state.liveStageMetrics.length > 0) {
-      m = {
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        cache_write_tokens: 0,
-        cache_tokens: 0,
-        total_tokens: 0,
-        llm_turns: 0,
-        tool_calls: 0,
-        total_duration_ms: 0,
-        triage_duration_ms: 0,
-        investigate_duration_ms: 0,
-        merge_duration_ms: 0,
-        harness_guard_count: 0,
-        phase_gate_blocks: 0,
-        doom_loop_count: 0,
-        doom_loop_breaks: 0,
-        evidence_rejections: 0,
-        compaction_guards: 0,
-        truncated_results: 0,
-        stages: state.liveStageMetrics
+    if (state.liveStageMetrics.length > 0) {
+      const stageMap = new Map();
+      const order = [];
+      const upsert = (entry, preferIfEqual) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const key = `${entry.stage || ''}:${entry.branch || ''}`;
+        if (!stageMap.has(key)) {
+          stageMap.set(key, entry);
+          order.push(key);
+          return true;
+        }
+        const cur = stageMap.get(key);
+        const curTerm = cur.status && cur.status !== 'running';
+        const incTerm = entry.status && entry.status !== 'running';
+        if (curTerm && !incTerm) return false;
+        const curTok = Number(cur.total_tokens) || 0;
+        const incTok = Number(entry.total_tokens) || 0;
+        const curTurns = Number(cur.llm_turns) || 0;
+        const incTurns = Number(entry.llm_turns) || 0;
+        if (
+          incTok > curTok ||
+          incTurns > curTurns ||
+          (incTerm && !curTerm) ||
+          (preferIfEqual && incTok >= curTok && incTurns >= curTurns)
+        ) {
+          stageMap.set(key, entry);
+          return true;
+        }
+        return false;
       };
+
+      if (m && Array.isArray(m.stages)) {
+        for (const s of m.stages) upsert(s, false);
+      }
+      let liveUpdated = !m;
       for (const s of state.liveStageMetrics) {
-        m.input_tokens += Number(s.input_tokens) || 0;
-        m.output_tokens += Number(s.output_tokens) || 0;
-        m.cache_read_tokens += Number(s.cache_read_tokens) || 0;
-        m.cache_write_tokens += Number(s.cache_write_tokens) || 0;
-        m.cache_tokens += Number(s.cache_tokens) || 0;
-        m.total_tokens += Number(s.total_tokens) || 0;
-        m.llm_turns += Number(s.llm_turns) || 0;
-        m.tool_calls += Number(s.tool_calls) || 0;
-        m.total_duration_ms += Number(s.duration_ms) || 0;
-        m.harness_guard_count += Number(s.harness_guard_count) || 0;
-        m.phase_gate_blocks += Number(s.phase_gate_blocks) || 0;
-        m.doom_loop_count += Number(s.doom_loop_count) || 0;
-        m.doom_loop_breaks += Number(s.doom_loop_breaks) || 0;
-        m.evidence_rejections += Number(s.evidence_rejections) || 0;
-        m.compaction_guards += Number(s.compaction_guards) || 0;
-        m.truncated_results += Number(s.truncated_results) || 0;
-        if (s.stage === 'triage') m.triage_duration_ms = Math.max(m.triage_duration_ms, Number(s.duration_ms) || 0);
-        if (s.stage === 'investigate_branch') m.investigate_duration_ms = Math.max(m.investigate_duration_ms, Number(s.duration_ms) || 0);
-        if (s.stage === 'merge') m.merge_duration_ms = Math.max(m.merge_duration_ms, Number(s.duration_ms) || 0);
+        if (upsert(s, true)) liveUpdated = true;
+      }
+
+      if (liveUpdated && order.length > 0) {
+        const mergedStages = order.map((k) => stageMap.get(k));
+        const baseTriage = Number(m?.triage_duration_ms) || 0;
+        const baseInv = Number(m?.investigate_duration_ms) || 0;
+        const baseMerge = Number(m?.merge_duration_ms) || 0;
+        const baseTotalDur = Number(m?.total_duration_ms) || 0;
+        const agg = {
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          cache_tokens: 0,
+          total_tokens: 0,
+          llm_turns: 0,
+          tool_calls: 0,
+          total_duration_ms: baseTotalDur,
+          triage_duration_ms: baseTriage,
+          investigate_duration_ms: baseInv,
+          merge_duration_ms: baseMerge,
+          harness_guard_count: 0,
+          phase_gate_blocks: 0,
+          doom_loop_count: 0,
+          doom_loop_breaks: 0,
+          evidence_rejections: 0,
+          compaction_guards: 0,
+          truncated_results: 0,
+          stages: mergedStages
+        };
+        let stageDurSum = 0;
+        for (const s of mergedStages) {
+          const sCache = Number(s.cache_tokens) || ((Number(s.cache_read_tokens) || 0) + (Number(s.cache_write_tokens) || 0));
+          const sIn = Number(s.input_tokens) || 0;
+          const sOut = Number(s.output_tokens) || 0;
+          const sTot = Math.max(Number(s.total_tokens) || 0, sIn + sOut + sCache);
+          agg.input_tokens += sIn;
+          agg.output_tokens += sOut;
+          agg.cache_read_tokens += Number(s.cache_read_tokens) || 0;
+          agg.cache_write_tokens += Number(s.cache_write_tokens) || 0;
+          agg.cache_tokens += sCache;
+          agg.total_tokens += sTot;
+          agg.llm_turns += Number(s.llm_turns) || 0;
+          agg.tool_calls += Number(s.tool_calls) || 0;
+          stageDurSum += Number(s.duration_ms) || 0;
+          agg.harness_guard_count += Number(s.harness_guard_count) || 0;
+          agg.phase_gate_blocks += Number(s.phase_gate_blocks) || 0;
+          agg.doom_loop_count += Number(s.doom_loop_count) || 0;
+          agg.doom_loop_breaks += Number(s.doom_loop_breaks) || 0;
+          agg.evidence_rejections += Number(s.evidence_rejections) || 0;
+          agg.compaction_guards += Number(s.compaction_guards) || 0;
+          agg.truncated_results += Number(s.truncated_results) || 0;
+          if (s.stage === 'triage' && agg.triage_duration_ms === 0) agg.triage_duration_ms = Math.max(agg.triage_duration_ms, Number(s.duration_ms) || 0);
+          if (s.stage === 'investigate_branch' && agg.investigate_duration_ms === 0) agg.investigate_duration_ms = Math.max(agg.investigate_duration_ms, Number(s.duration_ms) || 0);
+          if (s.stage === 'merge' && agg.merge_duration_ms === 0) agg.merge_duration_ms = Math.max(agg.merge_duration_ms, Number(s.duration_ms) || 0);
+        }
+        const phaseTotal = agg.triage_duration_ms + agg.investigate_duration_ms + agg.merge_duration_ms;
+        agg.total_duration_ms = Math.max(agg.total_duration_ms, phaseTotal || stageDurSum);
+        m = agg;
       }
     }
 
@@ -2689,6 +2770,7 @@
     const inp = Number(m?.input_tokens) || 0;
     const out = Number(m?.output_tokens) || 0;
     const cache = Number(m?.cache_tokens) || ((Number(m?.cache_read_tokens) || 0) + (Number(m?.cache_write_tokens) || 0));
+    const totalInp = inp + cache;
     const turns = Number(m?.llm_turns) || 0;
     const tools = Number(m?.tool_calls) || 0;
     const totalDur = Number(m?.total_duration_ms) || 0;
@@ -2707,12 +2789,12 @@
         <div class="metric-kpi">
           <span class="metric-kpi-label">总 Token</span>
           <span class="metric-kpi-val" style="color:#67e8f9;">${escapeHtml(formatTokens(totalTokens))}</span>
-          <span class="metric-kpi-sub">in ${escapeHtml(formatTokens(inp))} · out ${escapeHtml(formatTokens(out))}</span>
+          <span class="metric-kpi-sub" title="总输入（未缓存 + 缓存）与输出 Token">in ${escapeHtml(formatTokens(totalInp))} · out ${escapeHtml(formatTokens(out))}</span>
         </div>
         <div class="metric-kpi">
           <span class="metric-kpi-label">总耗时 (MTTR)</span>
           <span class="metric-kpi-val">${escapeHtml(formatDuration(totalDur))}</span>
-          <span class="metric-kpi-sub">缓存 ${escapeHtml(formatTokens(cache))}</span>
+          <span class="metric-kpi-sub">缓存命中 ${escapeHtml(formatTokens(cache))}</span>
         </div>
         <div class="metric-kpi">
           <span class="metric-kpi-label">LLM 轮次</span>
@@ -2726,9 +2808,10 @@
         </div>
       </div>
       <div class="token-split">
-        <span>输入: ${escapeHtml(inp.toLocaleString('en-US'))}</span>
-        <span>输出: ${escapeHtml(out.toLocaleString('en-US'))}</span>
+        <span title="未缓存输入 + 缓存命中，与模型平台输入 Tokens 口径一致">总输入: ${escapeHtml(totalInp.toLocaleString('en-US'))}</span>
+        <span>未缓存: ${escapeHtml(inp.toLocaleString('en-US'))}</span>
         <span>缓存: ${escapeHtml(cache.toLocaleString('en-US'))}</span>
+        <span>输出: ${escapeHtml(out.toLocaleString('en-US'))}</span>
       </div>`;
 
     if (phaseSum > 0) {
@@ -2778,13 +2861,17 @@
               </tr>
             </thead>
             <tbody>
-              ${stages.map((s) => `<tr>
-                <td title="${escapeHtml((s.stage || '') + ' · ' + (s.branch || ''))}">${escapeHtml(s.branch || s.stage || '-')}</td>
-                <td>${escapeHtml(s.status || '-')}</td>
+              ${stages.map((s) => {
+                const label = s.branch && s.branch !== 'main' ? s.branch : (s.stage || s.branch || '-');
+                const statusLabel = s.status === 'completed' ? 'done' : (s.status || '-');
+                return `<tr>
+                <td title="${escapeHtml((s.stage || '') + ' · ' + (s.branch || ''))}">${escapeHtml(label)}</td>
+                <td title="${escapeHtml(s.status || '-')}">${escapeHtml(statusLabel)}</td>
                 <td class="num">${escapeHtml(formatTokens(s.total_tokens))}</td>
                 <td class="num">${Number(s.llm_turns) || 0}/${Number(s.tool_calls) || 0}</td>
                 <td class="num">${escapeHtml(formatDuration(s.duration_ms))}</td>
-              </tr>`).join('')}
+              </tr>`;
+              }).join('')}
             </tbody>
           </table>
         </div>

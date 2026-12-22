@@ -133,7 +133,17 @@ export async function runWithPiSDK({ mode, params, signal, emitEvent, execGatewa
 
   // Stream Pi AgentSession events back to Go Control Plane (Hot EventBus + Cold Session Tree).
   const unsubscribe = session.subscribe((ev) => {
-    metricsTracker.recordSessionEvent(ev);
+    const turnRecorded = metricsTracker.recordSessionEvent(ev);
+    if (turnRecorded) {
+      emitEvent(branch, "stage_metrics", {
+        phase: harnessCtx.getPhase(),
+        payload: metricsTracker.snapshot({
+          status: "running",
+          session,
+          harnessCtx,
+        }),
+      });
+    }
     if (ev.type === "message_update" && ev.assistantMessageEvent?.type === "text_delta") {
       const delta = ev.assistantMessageEvent.delta || "";
       if (delta) {

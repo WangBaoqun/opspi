@@ -234,6 +234,7 @@ func (s *Scheduler) runIncidentFrom(ctx context.Context, inc store.Incident, ini
 		return func(ev sidecar.EventPayload) {
 			if ev.Type == "stage_metrics" && stageSlot >= 0 {
 				tracker.recordEventPayload(stageSlot, ev.Payload)
+				s.flushMetrics(inc.ID, tracker)
 			}
 			evBranch := ev.Branch
 			if evBranch == "" {
